@@ -233,8 +233,20 @@ void moe_local_experts(const std::int32_t* ids, int pairs, int begin, int end, s
 void moe_weighted_rows(const float* rows, const std::int32_t* ids, const float* weights, int tokens,
                        int per_token, int row_values, unsigned long long* fixed,
                        cudaStream_t stream);
+void moe_weighted_rows_bf16(const float* rows, const std::int32_t* ids, const float* weights,
+                            int tokens, int per_token, int row_values, __nv_bfloat16* out,
+                            cudaStream_t stream);
+void moe_weighted_rows_f32(const float* rows, const std::int32_t* ids, const float* weights,
+                           int tokens, int per_token, int row_values, float* out,
+                           cudaStream_t stream);
 void add_fixed_parts(unsigned long long* sums, const unsigned long long* const* parts, int count,
                      std::int64_t n, cudaStream_t stream);
+void add_fixed_parts_to_f32(float* y, const unsigned long long* const* parts, int count,
+                            std::int64_t n, cudaStream_t stream);
+void add_bf16_parts_to_f32(float* y, const __nv_bfloat16* const* parts, int count,
+                           std::int64_t n, cudaStream_t stream);
+void add_f32_parts_to_f32(float* y, const float* const* parts, int count,
+                          std::int64_t n, cudaStream_t stream);
 
 // One projection of every expert: expert e's `rows` rows of `k` values start at experts[e].
 struct MoeTable {

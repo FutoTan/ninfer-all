@@ -32,6 +32,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -41,6 +42,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -375,6 +377,8 @@ struct Executor::Impl {
     std::vector<ExpertPeer> expert_peers; // by rank; rank 0's is unused
     std::unique_ptr<ExpertParallelExchange> expert_exchange;
     DeviceBuffer expert_pack; // a call's packed input, on rank 0
+    enum class EpPrefillDtype { Bf16, Fp32, Fixed };
+    EpPrefillDtype ep_prefill_dtype = EpPrefillDtype::Fixed;
     // The head divided over the ranks for calls of up to kMaxVectorColumns logit columns; every
     // rank holds a range of its rows in proportion to its copy bandwidth.
     std::unique_ptr<models::DividedHead> divided_head;
@@ -544,8 +548,19 @@ struct Executor::Impl {
         stream              = device.stream;
         sms                 = device.multiprocessor_count();
         const int device_id = device.rank(0).device;
-        growing = !model.expert_banks().empty() && !options.expert_cache_bytes &&
-                  vmm::granularity(device_id) != 0;
+        if (const char* env = std::getenv("NINFER_EP_PREFILL_DTYPE")) {
+            if (std::strcmp(env, "fp32") == 0) {
+                ep_prefill_dtype = EpPrefillDtype::Fp32;
+            } else if (std::strcmp(env, "fixed") == 0) {
+                ep_prefill_dtype = EpPrefillDtype::Fixed;
+            } else if (std::strcmp(env, "bf16") == 0) {
+                ep_prefill_dtype = EpPrefillDtype::Bf16;
+            }
+        }
+        const bool rank0_has_experts =
+            expert_ranges.empty() || expert_ranges[0].second > expert_ranges[0].first;
+        growing = !model.expert_banks().empty() && rank0_has_experts &&
+                  !options.expert_cache_bytes && vmm::granularity(device_id) != 0;
         hidden      = int(config.hidden_size);
         streams     = int(config.hc_mult);
         heads       = int(config.num_attention_heads);
@@ -1495,20 +1510,8 @@ struct Executor::Impl {
         const auto [first, last] =
             expert_ranges.empty() ? std::pair<std::uint32_t, std::uint32_t>{0, config.num_experts}
                                   : expert_ranges[0];
-        std::vector<ExpertDeliveryLayer> sources = delivery_sources(first, last);
-        // One whole-layer bank at least (the transport adds a second where memory allows).
-        const auto bank     = bank_bytes(last - first);
         const auto metadata = delivery_metadata();
-        std::size_t free = 0, total = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free, &total));
-        const auto cache = options.expert_cache_bytes.value_or(0);
-        if (bank + metadata + cache + unbacked() + launch_reserve() > free) {
-            throw InsufficientMemory("DeepSeek-V4.1: expert delivery needs " +
-                std::to_string((bank + metadata + cache) >> 20) + " MiB beside " +
-                std::to_string(unbacked() >> 20) + " MiB for the growing caches and " +
-                std::to_string(launch_reserve() >> 20) +
-                " MiB kept free for CUDA graphs and kernel loading after workspace allocation");
-        }
+        const auto cache    = options.expert_cache_bytes.value_or(0);
         ExpertDeliveryOptions transport;
         transport.pair_capacity   = options.prefill_chunk * config.top_k_experts;
         transport.top_k           = config.top_k_experts;
@@ -1521,35 +1524,45 @@ struct Executor::Impl {
         if (!(dma_share >= 0 && dma_share <= 1) || options.expert_cpu_threads > 256) {
             throw std::invalid_argument("DeepSeek-V4.1: the DMA share must be 0..1 and CPU threads 0..256");
         }
-        std::vector<CpuExpertLayer> cpu_layers;
-        bool computes = false;
-        for (const auto& b : model.expert_banks()) {
-            cpu_layers.push_back({b.gate_up_type, b.down_type, std::int64_t(b.gate_up_row_bytes),
-                                  std::int64_t(b.down_row_bytes)});
-            computes = computes || CpuExperts::computes(cpu_layers.back(), hidden, width);
+        if (last > first) {
+            std::vector<ExpertDeliveryLayer> sources = delivery_sources(first, last);
+            const auto bank                          = bank_bytes(last - first);
+            std::size_t free = 0, total = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free, &total));
+            if (bank + metadata + cache + unbacked() + launch_reserve() > free) {
+                throw InsufficientMemory("DeepSeek-V4.1: expert delivery needs " +
+                    std::to_string((bank + metadata + cache) >> 20) + " MiB beside " +
+                    std::to_string(unbacked() >> 20) + " MiB for the growing caches and " +
+                    std::to_string(launch_reserve() >> 20) +
+                    " MiB kept free for CUDA graphs and kernel loading after workspace allocation");
+            }
+            std::vector<CpuExpertLayer> cpu_layers;
+            bool computes = false;
+            for (const auto& b : model.expert_banks()) {
+                cpu_layers.push_back({b.gate_up_type, b.down_type, std::int64_t(b.gate_up_row_bytes),
+                                      std::int64_t(b.down_row_bytes)});
+                computes = computes || CpuExperts::computes(cpu_layers.back(), hidden, width);
+            }
+            const bool cpu_share =
+                expert_ranges.empty() &&
+                (options.expert_dma_share ? dma_share < 1
+                                          : model.expert_residency() == ExpertResidency::Host);
+            if (computes && cpu_share) {
+                cpu_experts = std::make_unique<CpuExperts>(std::move(cpu_layers), hidden, width,
+                    int(config.top_k_experts), config.swiglu_limit);
+                transport.cpu.products      = cpu_experts.get();
+                transport.cpu.input_bytes   = cpu_experts->input_bytes();
+                transport.cpu.product_bytes = cpu_experts->product_bytes();
+                transport.cpu.share         = 1.0 - double(dma_share);
+                transport.cpu.balance       = !options.expert_dma_share;
+                transport.cpu.threads       = options.expert_cpu_threads;
+            }
+            delivery = std::make_unique<ExpertDelivery>(device.rank(0), model.expert_files(),
+                                                        std::move(sources), transport);
         }
-        // A disk expert the CPU computes needs the same file read as a copied one; on an RTX 4090
-        // host every split of disk experts decoded slower than copying every miss, so the CPU
-        // computes disk experts only at an explicit share.
-        // Under expert parallelism every rank copies all of its misses.
-        const bool cpu_share =
-            expert_ranges.empty() &&
-            (options.expert_dma_share ? dma_share < 1
-                                      : model.expert_residency() == ExpertResidency::Host);
-        if (computes && cpu_share) {
-            cpu_experts = std::make_unique<CpuExperts>(std::move(cpu_layers), hidden, width,
-                int(config.top_k_experts), config.swiglu_limit);
-            transport.cpu.products      = cpu_experts.get();
-            transport.cpu.input_bytes   = cpu_experts->input_bytes();
-            transport.cpu.product_bytes = cpu_experts->product_bytes();
-            transport.cpu.share         = 1.0 - double(dma_share);
-            transport.cpu.balance       = !options.expert_dma_share;
-            transport.cpu.threads       = options.expert_cpu_threads;
-        }
-        delivery = std::make_unique<ExpertDelivery>(device.rank(0), model.expert_files(),
-                                                    std::move(sources), transport);
         for (std::size_t r = 1; r < expert_peers.size(); ++r) {
             const auto [begin, end] = expert_ranges[r];
+            if (end <= begin) { continue; }
             RankBinding bind(device, r);
             std::size_t free_r = 0, total_r = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_r, &total_r));
@@ -1574,14 +1587,40 @@ struct Executor::Impl {
             expert_peers[r].delivery = std::make_unique<ExpertDelivery>(
                 rank, model.expert_files(), delivery_sources(begin, end), peer);
         }
+        // Preload any non-elastic delivery whose full expert range fits permanently in VRAM,
+        // in parallel across ranks so CUDA graphs capture the zero-miss fast path.
+        std::vector<std::thread> preloaders;
+        if (delivery) {
+            preloaders.emplace_back([&] { (void)delivery->preload_all(); });
+        }
+        for (std::size_t r = 1; r < expert_peers.size(); ++r) {
+            if (expert_peers[r].delivery) {
+                preloaders.emplace_back([&, r] { (void)expert_peers[r].delivery->preload_all(); });
+            }
+        }
+        for (std::thread& th : preloaders) { th.join(); }
     }
 
     void set_expert_ranges(std::span<const double> weights) {
+        std::vector<std::size_t> active;
+        std::vector<double> active_weights;
+        for (std::size_t r = 0; r < weights.size(); ++r) {
+            if (!std::isfinite(weights[r]) || weights[r] < 0.0) {
+                throw std::invalid_argument("tensor-split weights must be finite and non-negative");
+            }
+            if (weights[r] > 0.0) {
+                active.push_back(r);
+                active_weights.push_back(weights[r]);
+            }
+        }
+        if (active.empty()) {
+            throw std::invalid_argument("tensor-split needs at least one positive weight");
+        }
         const auto ends =
-            split_shares(config.num_experts, unit_positions(config.num_experts, 1), weights);
-        expert_ranges.clear();
-        for (std::size_t r = 0; r + 1 < ends.size(); ++r) {
-            expert_ranges.emplace_back(std::uint32_t(ends[r]), std::uint32_t(ends[r + 1]));
+            split_shares(config.num_experts, unit_positions(config.num_experts, 1), active_weights);
+        expert_ranges.assign(weights.size(), {0, 0});
+        for (std::size_t i = 0; i < active.size(); ++i) {
+            expert_ranges[active[i]] = {std::uint32_t(ends[i]), std::uint32_t(ends[i + 1])};
         }
     }
 
@@ -1690,7 +1729,12 @@ struct Executor::Impl {
         const int t = max_moe_tokens();
         const std::size_t input =
             std::max(expert_input(t).bytes, expert_input(gguf::kMaxVectorColumns).bytes);
-        const std::size_t part = std::size_t(t) * hidden * 8;
+        const std::size_t prefill_elem =
+            ep_prefill_dtype == EpPrefillDtype::Bf16 ? 2 :
+            ep_prefill_dtype == EpPrefillDtype::Fp32 ? 4 : 8;
+        const std::size_t part = std::max(
+            std::size_t(std::max<int>(gguf::kMaxVectorColumns, int(options.sequences))) * hidden * 8,
+            std::size_t(t) * hidden * prefill_elem);
         expert_pack            = DeviceBuffer(input);
         expert_exchange        = std::make_unique<ExpertParallelExchange>(device, input, part);
         expert_peers.resize(device.size());
@@ -3106,7 +3150,7 @@ struct Executor::Impl {
     void expert_part(const LayerPlan& p, ExpertDelivery& from,
                      std::pair<std::uint32_t, std::uint32_t> range, const void* xq,
                      const __nv_bfloat16* xb, const float* scale, const std::int32_t* ids,
-                     const float* weights, int t, unsigned long long* fixed, WorkspaceArena& space,
+                     const float* weights, int t, void* out_part, WorkspaceArena& space,
                      cudaStream_t on) {
         auto scope  = space.scope();
         const int k = p.top_k, w = width, pairs = t * k;
@@ -3116,8 +3160,11 @@ struct Executor::Impl {
         gguf::moe_local_experts(ids, pairs, int(range.first), int(range.second), mine, on);
         const gguf::MoeRouting routing =
             gguf::moe_sort_routes(mine, pairs, n, take(gguf::moe_routing_bytes(n, pairs)), on);
-        const ExpertDelivery::Call call =
-            from.begin(std::size_t(p.delivery_layer), mine, std::uint32_t(pairs), on);
+        const bool resident = from.fully_resident();
+        std::optional<ExpertDelivery::Call> call;
+        if (!resident) {
+            call = from.begin(std::size_t(p.delivery_layer), mine, std::uint32_t(pairs), on);
+        }
         const auto* tables = from.tables(std::size_t(p.delivery_layer));
         const auto [gate_up_aligned, down_aligned] = delivered_aligned16(p, from);
         const gguf::MoeTable gate_up{tables + 2 * n, p.gate_up_row_bytes, 2 * w, hidden,
@@ -3128,6 +3175,7 @@ struct Executor::Impl {
         auto* gu             = static_cast<float*>(take(std::size_t(pairs) * 2 * w * 4));
         auto* middle         = static_cast<__nv_bfloat16*>(take(std::size_t(pairs) * w * 2));
         if (vector_call(p, t)) {
+            auto* fixed = static_cast<unsigned long long*>(out_part);
             // A wide call's input arrives as BF16 rows: its vector activation is quantized here,
             // as rank 0 quantizes it.
             if (t > gguf::kMaxVectorColumns) {
@@ -3138,12 +3186,22 @@ struct Executor::Impl {
             const int chunk = t <= 1 ? 1 : t <= 2 ? 2 : t <= 4 ? 4 : 8;
             void* act2      = take(gguf::vector_activation_bytes(w, pairs));
             CUDA_CHECK(cudaMemsetAsync(fixed, 0, std::size_t(t) * hidden * 8, on));
-            CUDA_CHECK(cudaMemsetAsync(gu, 0, std::size_t(pairs) * 2 * w * 4, on));
             gguf::MoeOutput rows;
             rows.f32 = gu;
             gguf::MoeOutput out;
             out.weighted       = fixed;
             out.weights        = weights;
+            if (resident) {
+                gguf::moe_vector_product(p.gate_up_type, gate_up, routing, max_active, k, k, xq, t,
+                                         rows, chunk, on);
+                kernels::clamped_swiglu(gu, 2 * w, pairs, w, config.swiglu_limit, scale, k, middle,
+                                        w, on);
+                gguf::quantize_vector_activation(middle, w, pairs, nullptr, act2, on);
+                gguf::moe_vector_product(p.down_type, down, routing, max_active, 1, k, act2, pairs,
+                                         out, chunk, on);
+                return;
+            }
+            CUDA_CHECK(cudaMemsetAsync(gu, 0, std::size_t(pairs) * 2 * w * 4, on));
             const auto compute = [&](const std::int32_t* set) {
                 gguf::MoeRouting part = routing;
                 part.active_count     = set;
@@ -3156,12 +3214,12 @@ struct Executor::Impl {
                 gguf::moe_vector_product(p.down_type, down, part, max_active, 1, k, act2, pairs,
                                          out, chunk, on);
             };
-            compute(call.cached_experts);
+            compute(call->cached_experts);
             from.await(on);
-            compute(call.missing_experts);
+            compute(call->missing_experts);
             return;
         }
-        from.await(on);
+        if (!resident) { from.await(on); }
         if (matrix_route(p, true, p.gate_up_type, 2 * w, hidden, t)) {
             void* act = take(gguf::moe_matrix_activation_bytes(hidden, pairs));
             gguf::quantize_moe_matrix_activation(
@@ -3195,19 +3253,33 @@ struct Executor::Impl {
             gguf::moe_vector_product(p.down_type, down, routing, max_active, 1, k, act, pairs, out,
                                      8, on);
         }
-        gguf::moe_weighted_rows(rows, mine, weights, t, k, hidden, fixed, on);
+        if (ep_prefill_dtype == EpPrefillDtype::Bf16) {
+            gguf::moe_weighted_rows_bf16(rows, mine, weights, t, k, hidden,
+                                         static_cast<__nv_bfloat16*>(out_part), on);
+        } else if (ep_prefill_dtype == EpPrefillDtype::Fp32) {
+            gguf::moe_weighted_rows_f32(rows, mine, weights, t, k, hidden,
+                                        static_cast<float*>(out_part), on);
+        } else {
+            gguf::moe_weighted_rows(rows, mine, weights, t, k, hidden,
+                                    static_cast<unsigned long long*>(out_part), on);
+        }
     }
 
     // Expert parallelism's routed experts after rank 0 has routed the call: the input goes to every
     // other rank, each runs its part while rank 0 runs its own and the shared expert, and the
     // parts' sum is added to y. Up to 8 tokens this is the sum one device adds, bit for bit; a
-    // wider call sums in the same fixed point where one device weighs FP32 rows in moe_combine.
+    // wider call sums weighted FP32 rows compressed to BF16/FP32 (or fixed point).
     template <typename Shared>
     void routed_parallel(const LayerPlan& p, const __nv_bfloat16* xb, const void* xq,
                          const float* scale, const std::int32_t* ids, const float* weights, int t,
                          float* y, Shared&& shared) {
         const std::size_t pairs  = std::size_t(t) * p.top_k;
-        const std::size_t part   = std::size_t(t) * hidden * 8;
+        const bool is_vec        = vector_call(p, t);
+        const std::size_t elem_b = is_vec ? 8
+                                          : (ep_prefill_dtype == EpPrefillDtype::Bf16 ? 2
+                                             : ep_prefill_dtype == EpPrefillDtype::Fp32 ? 4
+                                                                                        : 8);
+        const std::size_t part   = std::size_t(t) * hidden * elem_b;
         const ExpertInput layout = expert_input(t);
         auto* pack               = static_cast<std::byte*>(expert_pack.p);
         CUDA_CHECK(cudaMemcpyAsync(pack, t <= gguf::kMaxVectorColumns ? xq : xb, layout.activation,
@@ -3219,36 +3291,71 @@ struct Executor::Impl {
         CUDA_CHECK(cudaMemcpyAsync(pack + layout.weights, weights, pairs * 4,
                                    cudaMemcpyDeviceToDevice, stream));
         const std::size_t slot = expert_exchange->send(pack, layout.bytes, stream);
+        std::vector<std::size_t> reply_bytes(device.size() - 1, 0);
         for (std::size_t r = 1; r < device.size(); ++r) {
             RankBinding bind(device, r);
             ExpertPeer& peer = expert_peers[r];
             auto* input      = static_cast<std::byte*>(
                 expert_exchange->receive(r, layout.bytes, slot, peer.stream));
-            expert_part(p, *peer.delivery, expert_ranges[r], input,
-                        reinterpret_cast<const __nv_bfloat16*>(input),
-                        reinterpret_cast<const float*>(input + layout.scale),
-                        reinterpret_cast<const std::int32_t*>(input + layout.ids),
-                        reinterpret_cast<const float*>(input + layout.weights), t,
-                        static_cast<unsigned long long*>(expert_exchange->part(r)), *peer.workspace,
-                        peer.stream);
-            expert_exchange->reply(r, part, slot, peer.stream);
+            if (expert_ranges[r].second > expert_ranges[r].first) {
+                expert_part(p, *peer.delivery, expert_ranges[r], input,
+                            reinterpret_cast<const __nv_bfloat16*>(input),
+                            reinterpret_cast<const float*>(input + layout.scale),
+                            reinterpret_cast<const std::int32_t*>(input + layout.ids),
+                            reinterpret_cast<const float*>(input + layout.weights), t,
+                            expert_exchange->part(r), *peer.workspace, peer.stream);
+                reply_bytes[r - 1] = part;
+            }
+            expert_exchange->reply(r, reply_bytes[r - 1], slot, peer.stream);
         }
-        auto* fixed = alloc<unsigned long long>(std::size_t(t) * hidden);
-        expert_part(p, *delivery, expert_ranges[0], xq, xb, scale, ids, weights, t, fixed,
-                    *workspace, stream);
+        const bool rank0_active = expert_ranges[0].second > expert_ranges[0].first;
+        void* local_part        = nullptr;
+        if (rank0_active) {
+            local_part = workspace->alloc_bytes(part).data;
+            expert_part(p, *delivery, expert_ranges[0], xq, xb, scale, ids, weights, t, local_part,
+                        *workspace, stream);
+        }
         shared(t <= gguf::kMaxVectorColumns ? xq : nullptr);
-        std::vector<const unsigned long long*> parts;
-        for (void* received : expert_exchange->collect(part, slot, stream)) {
-            parts.push_back(static_cast<const unsigned long long*>(received));
+        const auto received = expert_exchange->collect(reply_bytes, slot, stream);
+        const std::int64_t n = std::int64_t(t) * hidden;
+        if (is_vec || ep_prefill_dtype == EpPrefillDtype::Fixed) {
+            std::vector<const unsigned long long*> parts;
+            for (std::size_t i = 0; i < received.size(); ++i) {
+                if (reply_bytes[i] != 0) {
+                    parts.push_back(static_cast<const unsigned long long*>(received[i]));
+                }
+            }
+            if (rank0_active) {
+                auto* fixed = static_cast<unsigned long long*>(local_part);
+                gguf::add_fixed_parts(fixed, parts.data(), int(parts.size()), n, stream);
+                kernels::MoeCombineArgs combine;
+                combine.y      = y;
+                combine.tokens = t;
+                combine.hidden = hidden;
+                combine.fixed  = fixed;
+                kernels::moe_combine(combine, stream);
+            } else {
+                gguf::add_fixed_parts_to_f32(y, parts.data(), int(parts.size()), n, stream);
+            }
+        } else if (ep_prefill_dtype == EpPrefillDtype::Bf16) {
+            std::vector<const __nv_bfloat16*> parts;
+            if (rank0_active) { parts.push_back(static_cast<const __nv_bfloat16*>(local_part)); }
+            for (std::size_t i = 0; i < received.size(); ++i) {
+                if (reply_bytes[i] != 0) {
+                    parts.push_back(static_cast<const __nv_bfloat16*>(received[i]));
+                }
+            }
+            gguf::add_bf16_parts_to_f32(y, parts.data(), int(parts.size()), n, stream);
+        } else {
+            std::vector<const float*> parts;
+            if (rank0_active) { parts.push_back(static_cast<const float*>(local_part)); }
+            for (std::size_t i = 0; i < received.size(); ++i) {
+                if (reply_bytes[i] != 0) {
+                    parts.push_back(static_cast<const float*>(received[i]));
+                }
+            }
+            gguf::add_f32_parts_to_f32(y, parts.data(), int(parts.size()), n, stream);
         }
-        gguf::add_fixed_parts(fixed, parts.data(), int(parts.size()), std::int64_t(t) * hidden,
-                              stream);
-        kernels::MoeCombineArgs combine;
-        combine.y      = y;
-        combine.tokens = t;
-        combine.hidden = hidden;
-        combine.fixed  = fixed;
-        kernels::moe_combine(combine, stream);
     }
 
     // The routed experts of the block (their output added to y after `shared` stores the shared
@@ -3262,7 +3369,7 @@ struct Executor::Impl {
         auto* ids     = alloc<std::int32_t>(pairs);
         auto* weights = alloc<float>(pairs);
         const ExpertRouteBias held =
-            p.delivery_layer >= 0 && options.expert_route_bias > 0 &&
+            delivery && p.delivery_layer >= 0 && options.expert_route_bias > 0 &&
                     (!prompt_pass || options.expert_route_bias_prompts)
                 ? delivery->route_bias(std::size_t(p.delivery_layer), options.expert_route_bias)
                 : ExpertRouteBias{};
@@ -4585,22 +4692,27 @@ struct Executor::Impl {
                 reset_state(0);
             }
         }
-        if (delivery) {
-            const auto first =
-                profile_slice(expert_ranges.empty() ? 0 : expert_ranges[0].first,
-                              expert_ranges.empty() ? config.num_experts : expert_ranges[0].second);
-            delivery->drain();
-            delivery->prime(first ? &*first : nullptr);
+        if (delivery || !expert_peers.empty()) {
+            if (delivery) {
+                const auto first =
+                    profile_slice(expert_ranges.empty() ? 0 : expert_ranges[0].first,
+                                  expert_ranges.empty() ? config.num_experts : expert_ranges[0].second);
+                delivery->drain();
+                delivery->prime(first ? &*first : nullptr);
+            }
             for (std::size_t r = 1; r < expert_peers.size(); ++r) {
+                if (!expert_peers[r].delivery) { continue; }
                 const auto slice = profile_slice(expert_ranges[r].first, expert_ranges[r].second);
                 RankBinding bind(device, r);
                 expert_peers[r].delivery->drain();
                 expert_peers[r].delivery->prime(slice ? &*slice : nullptr);
             }
             std::lock_guard lock(expert_stats_mutex);
-            expert_startup_stats = delivery->stats();
+            if (delivery) { expert_startup_stats = delivery->stats(); }
             for (std::size_t r = 1; r < expert_peers.size(); ++r) {
-                expert_peers[r].startup = expert_peers[r].delivery->stats();
+                if (expert_peers[r].delivery) {
+                    expert_peers[r].startup = expert_peers[r].delivery->stats();
+                }
             }
         }
     }
@@ -4819,24 +4931,27 @@ void Executor::warm_up() {
 void Executor::check_experts() const {
     if (impl_->delivery) { impl_->delivery->check(); }
     for (std::size_t r = 1; r < impl_->expert_peers.size(); ++r) {
-        impl_->expert_peers[r].delivery->check();
+        if (impl_->expert_peers[r].delivery) { impl_->expert_peers[r].delivery->check(); }
     }
 }
 ExpertDeliveryStats Executor::expert_stats() const {
-    if (!impl_->delivery) { return {}; }
     std::lock_guard lock(impl_->expert_stats_mutex);
-    ExpertDeliveryStats out = impl_->delivery->stats() - impl_->expert_startup_stats;
+    ExpertDeliveryStats out{};
+    if (impl_->delivery) { out = impl_->delivery->stats() - impl_->expert_startup_stats; }
     for (std::size_t r = 1; r < impl_->expert_peers.size(); ++r) {
         const auto& peer = impl_->expert_peers[r];
-        out              = out + (peer.delivery->stats() - peer.startup);
+        if (peer.delivery) { out = out + (peer.delivery->stats() - peer.startup); }
     }
     return out;
 }
 ExpertRouteCounts Executor::expert_totals() const {
-    if (!impl_->delivery) { return {}; }
-    ExpertRouteCounts out = impl_->delivery->totals();
+    if (!impl_->delivery && impl_->expert_peers.empty()) { return {}; }
+    ExpertRouteCounts out =
+        impl_->delivery ? impl_->delivery->totals()
+                        : ExpertRouteCounts(impl_->config.num_hidden_layers);
     // Expert parallelism: every rank's counts at its experts' places.
     for (std::size_t r = 1; r < impl_->expert_peers.size(); ++r) {
+        if (!impl_->expert_peers[r].delivery) { continue; }
         const auto first  = impl_->expert_ranges[r].first;
         const auto counts = impl_->expert_peers[r].delivery->totals();
         for (std::size_t layer = 0; layer < counts.size(); ++layer) {

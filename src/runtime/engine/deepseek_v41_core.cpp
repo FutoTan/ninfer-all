@@ -484,11 +484,29 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     }
     if (!executor.expert_split.empty()) {
         const std::uint32_t experts = model->config().num_experts;
-        const auto ends = split_shares(experts, unit_positions(experts, 1), executor.expert_split);
+        std::vector<std::size_t> active;
+        std::vector<double> active_weights;
+        for (std::size_t rank = 0; rank < executor.expert_split.size(); ++rank) {
+            if (executor.expert_split[rank] > 0.0) {
+                active.push_back(rank);
+                active_weights.push_back(executor.expert_split[rank]);
+            }
+        }
+        const auto ends = split_shares(experts, unit_positions(experts, 1), active_weights);
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> rank_ranges(
+            executor.expert_split.size(), {0, 0});
+        for (std::size_t i = 0; i < active.size(); ++i) {
+            rank_ranges[active[i]] = {ends[i], ends[i + 1]};
+        }
         std::string ranges;
-        for (std::size_t rank = 0; rank + 1 < ends.size(); ++rank) {
-            ranges += (rank == 0 ? "" : ", ") + std::to_string(ends[rank]) + "-" +
-                      std::to_string(ends[rank + 1] - 1);
+        for (std::size_t rank = 0; rank < rank_ranges.size(); ++rank) {
+            ranges += (rank == 0 ? "" : ", ");
+            if (rank_ranges[rank].second > rank_ranges[rank].first) {
+                ranges += std::to_string(rank_ranges[rank].first) + "-" +
+                          std::to_string(rank_ranges[rank].second - 1);
+            } else {
+                ranges += "none";
+            }
         }
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "DeepSeek-V4.1: expert parallelism, routed experts by device %s, each "

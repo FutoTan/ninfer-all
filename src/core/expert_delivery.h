@@ -285,6 +285,10 @@ public:
     // of `profile` ([layer][expert], a routing profile of these layers) over every layer; with
     // top_k, the profile also seeds the tier's counts (ExpertTier::seed).
     void prime(const std::vector<std::vector<std::uint64_t>>* profile);
+    // If every expert of every layer fits in the non-elastic persistent cache, preloads all of
+    // them permanently so callers may bypass split_routes / host-handshake / missing passes.
+    bool preload_all();
+    [[nodiscard]] bool fully_resident() const noexcept;
     // Every route the narrow calls took through each layer's experts since prime().
     [[nodiscard]] std::vector<std::vector<std::uint64_t>> totals() const;
     // With a CPU share: its threads and vector backend, e.g. "15 pinned threads"; else empty.

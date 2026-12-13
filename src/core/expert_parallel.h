@@ -6,6 +6,7 @@
 
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cstddef>
 #include <memory>
 #include <span>
@@ -59,13 +60,24 @@ public:
     [[nodiscard]] std::size_t device_bytes(std::size_t rank) const;
 
 private:
+    struct DownSlot {
+        void* host = nullptr; // portable pinned host buffer shared by all peers
+        std::size_t pieces = 1;
+        std::array<cudaEvent_t, kLinkPipelineDepth> filled{};
+    };
+
     struct Peer {
-        std::unique_ptr<StageLink> down, up; // rank 0 to the peer, and back
+        int device = 0;
+        std::unique_ptr<StageLink> up; // peer back to rank 0
+        std::array<std::array<cudaEvent_t, kLinkPipelineDepth>, 2> drained{};
+        std::array<std::array<unsigned long long, kLinkPipelineDepth>, 2> drained_capture{};
         DeviceBuffer input, part;            // on the peer
         DeviceBuffer received;               // on rank 0
     };
 
+    int root_device_ = 0;
     std::size_t input_bytes_ = 0, part_bytes_ = 0;
+    std::array<DownSlot, 2> down_slots_{};
     std::vector<Peer> peers_; // by rank; rank 0's is empty
     std::size_t next_slot_ = 0;
 };

@@ -26,12 +26,17 @@ inline std::vector<double> parse_tensor_split(std::string_view text) {
         double value            = 0.0;
         const auto [end, error] = std::from_chars(piece.data(), piece.data() + piece.size(), value);
         if (piece.empty() || error != std::errc{} || end != piece.data() + piece.size() ||
-            !std::isfinite(value) || value <= 0.0) {
-            throw std::invalid_argument("--tensor-split entries must be positive numbers");
+            !std::isfinite(value) || value < 0.0) {
+            throw std::invalid_argument("--tensor-split entries must be non-negative numbers");
         }
         weights.push_back(value);
         if (comma == std::string_view::npos) { break; }
         start = comma + 1;
+    }
+    double sum = 0.0;
+    for (double w : weights) { sum += w; }
+    if (!(sum > 0.0)) {
+        throw std::invalid_argument("--tensor-split must have at least one positive entry");
     }
     return weights;
 }
