@@ -420,6 +420,23 @@ void dspark_confidence(const float* h, const float* pre, int tokens, int streams
                        const float* w, const __nv_bfloat16* embed, const std::int32_t* ids,
                        float* out, cudaStream_t stream);
 
+// Decode-step Attention TP KV/metadata sync (t <= 8): packs [pos(32B), seq(32B), vis(32B),
+// ring_rows(t * kWindowRowBytes), optional latent_rows(t * kLatentRowBytes)] on rank 0 and
+// scatters them into each peer's replicated ring/latents/topk buffers.
+inline constexpr std::size_t kAttnSyncMetaBytes = 96;
+inline constexpr std::size_t attn_sync_bytes(int tokens, bool has_latents) noexcept {
+    return kAttnSyncMetaBytes + std::size_t(tokens) * kWindowRowBytes +
+           (has_latents ? std::size_t(tokens) * kLatentRowBytes : 0);
+}
+void pack_attn_sync(const std::int32_t* pos, const std::int32_t* seq, const std::int32_t* vis,
+                    int sequence_scalar, int tokens, const std::uint8_t* ring,
+                    std::int64_t ring_seq_stride, int ring_mod, const std::uint8_t* latents,
+                    std::int64_t latent_seq_stride, int ratio, void* out_buf, cudaStream_t stream);
+void unpack_attn_sync(const void* in_buf, int tokens, std::uint8_t* peer_ring,
+                      std::int64_t ring_seq_stride, int ring_mod, std::uint8_t* peer_latents,
+                      std::int64_t latent_seq_stride, int ratio, const std::int32_t* in_topk,
+                      std::int32_t* peer_topk, int topk_count, cudaStream_t stream);
+
 // The reference roundings, for tests: one value to E4M3 (|x| <= 448) and to E2M1 (|x| <= 6), to
 // nearest with ties to even.
 __host__ __device__ inline float round_e4m3(float x) {

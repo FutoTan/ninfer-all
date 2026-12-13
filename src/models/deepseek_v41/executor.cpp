@@ -213,6 +213,7 @@ struct StqPlan {
 };
 
 struct LayerPlan {
+    int layer_index = -1;
     int ratio = 0;
     int experts = 0, top_k = 0; // the block's routed experts and how many a row takes
     bool kv_source = false, index_source = false, candidate_source = false, uses_candidates = false;
@@ -381,9 +382,32 @@ struct Executor::Impl {
     enum class EpPrefillDtype { Bf16, Fp32, Fixed };
     EpPrefillDtype ep_prefill_dtype = EpPrefillDtype::Fixed;
     std::unique_ptr<FastDecodeExchange> fast_exchange;
+    std::unique_ptr<FastDecodeExchange> attn_exchange;
     bool fast_ep_enabled = false;
+    bool attn_tp_enabled = false;
+    bool attn_tp_ready      = false;
     bool fast_decode_active = false;
     std::uint32_t fast_peer_mask = 0;
+    std::uint32_t all_peer_mask  = 0;
+    int attn_tp_heads            = 0;
+    int attn_tp_groups           = 0;
+    struct AttnTpLayer {
+        DeviceBuffer buf;
+        Weight query_b, output_a, output_b;
+        DeviceBuffer output_groups;
+        const float* sinks = nullptr;
+        DeviceBuffer ring;
+        DeviceBuffer latents;
+        std::size_t latents_row_bytes = 0;
+    };
+    struct AttnTpRank {
+        DeviceBuffer freq_window, freq_compressed;
+        DeviceBuffer group_routes;
+        std::vector<std::size_t> group_routes_at;
+        DeviceBuffer topk;
+        std::vector<AttnTpLayer> layers;
+    };
+    std::vector<AttnTpRank> attn_tp;
     // The head divided over the ranks for calls of up to kMaxVectorColumns logit columns; every
     // rank holds a range of its rows in proportion to its copy bandwidth.
     std::unique_ptr<models::DividedHead> divided_head;
@@ -565,9 +589,37 @@ struct Executor::Impl {
         if (const char* env = std::getenv("NINFER_FAST_EP")) {
             fast_ep_enabled = (std::strcmp(env, "1") == 0);
         }
+        if (const char* env = std::getenv("NINFER_ATTN_TP")) {
+            attn_tp_enabled = (std::strcmp(env, "1") == 0);
+        }
         const bool rank0_has_experts =
             expert_ranges.empty() || expert_ranges[0].second > expert_ranges[0].first;
-        growing = !model.expert_banks().empty() && rank0_has_experts &&
+        bool rank0_fits_static = false;
+        if (!model.expert_banks().empty() && rank0_has_experts && !expert_ranges.empty() &&
+            !split_by_room && !options.expert_cache_bytes) {
+            std::size_t free_b = 0, total_b = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+            std::uint64_t r0_experts = 0;
+            const auto [r0_lo, r0_hi] = expert_ranges[0];
+            for (const auto& bank : model.expert_banks()) {
+                for (std::uint32_t e = r0_lo; e < r0_hi; ++e) {
+                    for (const auto& blob : bank.delivery.experts[e]) {
+                        r0_experts += round_up(blob.bytes + blob.zero_tail, kAlign);
+                    }
+                }
+            }
+            std::uint64_t kv_est = 0;
+            for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
+                if (config.kv_source[i]) {
+                    kv_est += std::uint64_t(options.sequences) *
+                              (options.max_context / config.compress_ratios[i]) *
+                              kCompressedRowBytes;
+                }
+            }
+            const std::uint64_t reserve = std::uint64_t(12) << 30;
+            rank0_fits_static = (r0_experts + kv_est + reserve < free_b);
+        }
+        growing = !model.expert_banks().empty() && rank0_has_experts && !rank0_fits_static &&
                   !options.expert_cache_bytes && vmm::granularity(device_id) != 0;
         hidden      = int(config.hidden_size);
         streams     = int(config.hc_mult);
@@ -675,6 +727,7 @@ struct Executor::Impl {
         for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
             const LayerWeights& lw = w.layers[i];
             LayerPlan p = plan_block(lw, int(config.compress_ratios[i]), experts, top_k);
+            p.layer_index      = int(i);
             p.kv_source        = config.kv_source[i];
             p.index_source     = config.index_source[i];
             p.candidate_source = config.candidate_source == int(i);
@@ -1756,12 +1809,263 @@ struct Executor::Impl {
             CUDA_CHECK(cudaStreamCreateWithFlags(&expert_peers[r].stream, cudaStreamNonBlocking));
             expert_peers[r].workspace = std::make_unique<WorkspaceArena>(expert_part_bytes(t));
         }
+        plan_attention_tp();
         // Before the deliveries take what memory is left for their caches.
         if (models::DividedHead::divides(head, device.size())) {
             const int columns = gguf::kMaxVectorColumns;
             divided_head      = std::make_unique<models::DividedHead>(
                 device, head, row_bytes(head), rank_copy_bandwidth(device),
                 std::size_t(columns) * hidden * 2, columns);
+        }
+    }
+
+    void plan_attention_tp() {
+        const std::size_t R = device.size();
+        if (!attn_tp_enabled || !fast_exchange || R < 2 || R > FastDecodeExchange::kMaxRanks ||
+            loops() || heads % int(R) != 0 || groups % int(R) != 0) {
+            return;
+        }
+        const int h_sub    = heads / int(R);
+        const int g_sub    = groups / int(R);
+        const int ob_k_sub = g_sub * output_rank;
+        if (h_sub % 16 != 0 || layers.empty()) { return; }
+        for (const LayerPlan& p : layers) {
+            if (p.stq || p.query_b.input_columns != nullptr || p.output_a.input_columns != nullptr ||
+                p.output_b.input_columns != nullptr) {
+                return;
+            }
+            const auto ob_blk = gguf_block_shape(p.output_b.qtype);
+            if (ob_k_sub % ob_blk.elements != 0) { return; }
+        }
+
+        // Check peer VRAM headroom before allocating Attention TP buffers (weights + rings + latents).
+        std::size_t peer_kv_bytes = layers.size() * std::size_t(options.sequences) * kRingBytes;
+        for (const LayerPlan& p : layers) {
+            if (p.kv_source) {
+                peer_kv_bytes += std::size_t(options.sequences) * std::size_t(p.rows) *
+                                 kernels::kLatentRowBytes;
+            }
+        }
+        std::size_t peer_w_bytes = 0;
+        for (const LayerPlan& p : layers) {
+            const auto ob_blk        = gguf_block_shape(p.output_b.qtype);
+            const std::size_t qb_b   = std::size_t(h_sub) * kLatent * std::size_t(row_bytes(p.query_b));
+            const std::size_t oa_b   = std::size_t(ob_k_sub) * std::size_t(row_bytes(p.output_a));
+            const std::size_t ob_rb  = std::size_t(ob_k_sub / ob_blk.elements) * ob_blk.bytes;
+            const std::size_t ob_b   = std::size_t(hidden) * ob_rb;
+            peer_w_bytes += round_up(qb_b, kAlign) + round_up(oa_b, kAlign) +
+                            round_up(ob_b, kAlign) + round_up(std::size_t(h_sub) * 4, kAlign);
+        }
+        for (std::size_t r = 1; r < R; ++r) {
+            RankBinding bind(device, r);
+            std::size_t free_r = 0, total_r = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free_r, &total_r));
+            std::uint64_t exp_need = 0;
+            if (!split_by_room && r < expert_ranges.size()) {
+                const auto [e_lo, e_hi] = expert_ranges[r];
+                for (const auto& bank : model.expert_banks()) {
+                    for (std::uint32_t e = e_lo; e < e_hi; ++e) {
+                        for (const auto& blob : bank.delivery.experts[e]) {
+                            exp_need += round_up(blob.bytes + blob.zero_tail, kAlign);
+                        }
+                    }
+                }
+            }
+            if (peer_kv_bytes + peer_w_bytes + exp_need + (std::size_t(2) << 30) > free_r) {
+                return;
+            }
+        }
+
+        attn_tp_heads  = h_sub;
+        attn_tp_groups = g_sub;
+        all_peer_mask  = 0;
+        for (std::size_t r = 1; r < R; ++r) { all_peer_mask |= (1U << r); }
+
+        const std::size_t max_attn_down =
+            round_up(std::size_t(gguf::kMaxVectorColumns) * std::size_t(query_rank) * 2, kAlign) +
+            round_up(kernels::attn_sync_bytes(gguf::kMaxVectorColumns, true), kAlign) +
+            round_up(std::size_t(gguf::kMaxVectorColumns) * std::size_t(index_topk) * 4, kAlign);
+        attn_exchange = std::make_unique<FastDecodeExchange>(
+            device, max_attn_down, std::size_t(gguf::kMaxVectorColumns) * std::size_t(hidden));
+
+        // Build group_routing table for g_sub groups once on host.
+        std::vector<std::int32_t> g_words;
+        std::vector<std::size_t> g_at(std::size_t(gguf::kMaxVectorColumns) + 1, 0);
+        for (int t = 1; t <= gguf::kMaxVectorColumns; ++t) {
+            g_at[std::size_t(t)] = g_words.size();
+            for (int g = 0; g <= g_sub; ++g) { g_words.push_back(g * t); }
+            for (int g = 0; g < g_sub; ++g) {
+                for (int j = 0; j < t; ++j) { g_words.push_back(j * g_sub + g); }
+            }
+            for (int g = 0; g < g_sub; ++g) { g_words.push_back(g); }
+            g_words.push_back(g_sub);
+        }
+        std::vector<float> h_fw(freq_window.bytes / 4), h_fc(freq_compressed.bytes / 4);
+        {
+            RankBinding bind(device, 0);
+            CUDA_CHECK(cudaMemcpy(h_fw.data(), freq_window.p, freq_window.bytes, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(h_fc.data(), freq_compressed.p, freq_compressed.bytes, cudaMemcpyDeviceToHost));
+        }
+
+        attn_tp.resize(R);
+        for (std::size_t r = 0; r < R; ++r) {
+            RankBinding bind(device, r);
+            AttnTpRank& rk = attn_tp[r];
+            rk.group_routes_at = g_at;
+            rk.group_routes    = DeviceBuffer(g_words.size() * sizeof(std::int32_t));
+            rk.group_routes.copy_from_host(g_words.data(), g_words.size() * sizeof(std::int32_t));
+            rk.layers.resize(layers.size());
+            if (r > 0) {
+                rk.freq_window     = DeviceBuffer(freq_window.bytes);
+                rk.freq_compressed = DeviceBuffer(freq_compressed.bytes);
+                rk.freq_window.copy_from_host(h_fw.data(), freq_window.bytes);
+                rk.freq_compressed.copy_from_host(h_fc.data(), freq_compressed.bytes);
+                rk.topk = DeviceBuffer(std::size_t(gguf::kMaxVectorColumns) *
+                                       std::size_t(index_topk) * sizeof(std::int32_t));
+                rk.topk.fill(0);
+            }
+        }
+
+        std::vector<std::byte> h_qb, h_oa, h_ob, h_ob_slice;
+        std::vector<float> h_sinks(static_cast<std::size_t>(heads));
+        for (std::size_t l = 0; l < layers.size(); ++l) {
+            const LayerPlan& p      = layers[l];
+            const std::size_t qb_rb = std::size_t(row_bytes(p.query_b));
+            const std::size_t oa_rb = std::size_t(row_bytes(p.output_a));
+            const std::size_t ob_rb = std::size_t(row_bytes(p.output_b));
+            const auto ob_blk       = gguf_block_shape(p.output_b.qtype);
+            const std::size_t sub_ob_rb = std::size_t(ob_k_sub / ob_blk.elements) * ob_blk.bytes;
+            const std::size_t qb_sub_b  = std::size_t(h_sub) * kLatent * qb_rb;
+            const std::size_t oa_sub_b  = std::size_t(ob_k_sub) * oa_rb;
+            const std::size_t ob_sub_b  = std::size_t(hidden) * sub_ob_rb;
+            const std::size_t sk_sub_b  = std::size_t(h_sub) * sizeof(float);
+
+            h_qb.resize(std::size_t(p.query_b.n) * qb_rb);
+            h_oa.resize(std::size_t(p.output_a.n) * oa_rb);
+            h_ob.resize(std::size_t(hidden) * ob_rb);
+            h_ob_slice.resize(ob_sub_b);
+            {
+                RankBinding bind(device, 0);
+                CUDA_CHECK(cudaMemcpy(h_qb.data(), p.query_b.qdata, h_qb.size(), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(h_oa.data(), p.output_a.qdata, h_oa.size(), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(h_ob.data(), p.output_b.qdata, h_ob.size(), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(h_sinks.data(), p.sinks, std::size_t(heads) * sizeof(float),
+                                      cudaMemcpyDeviceToHost));
+            }
+
+            for (std::size_t r = 0; r < R; ++r) {
+                // Slice output_b columns [r * ob_k_sub, (r+1) * ob_k_sub) row by row.
+                for (int row = 0; row < hidden; ++row) {
+                    std::memcpy(h_ob_slice.data() + std::size_t(row) * sub_ob_rb,
+                                h_ob.data() + std::size_t(row) * ob_rb + r * sub_ob_rb, sub_ob_rb);
+                }
+                RankBinding bind(device, r);
+                AttnTpLayer& ly = attn_tp[r].layers[l];
+                if (r == 0) {
+                    ly.buf = DeviceBuffer(round_up(ob_sub_b, kAlign));
+                    ly.buf.copy_from_host(h_ob_slice.data(), ob_sub_b);
+                    ly.query_b   = p.query_b;
+                    ly.query_b.n = h_sub * kLatent;
+                    ly.output_a  = p.output_a;
+                    ly.output_a.n = ob_k_sub;
+                    ly.output_b  = p.output_b;
+                    ly.output_b.k = ob_k_sub;
+                    ly.output_b.qdata = ly.buf.p;
+                    ly.sinks     = p.sinks;
+                } else {
+                    const std::size_t off_oa = round_up(qb_sub_b, kAlign);
+                    const std::size_t off_ob = off_oa + round_up(oa_sub_b, kAlign);
+                    const std::size_t off_sk = off_ob + round_up(ob_sub_b, kAlign);
+                    const std::size_t tot    = off_sk + round_up(sk_sub_b, kAlign);
+                    ly.buf = DeviceBuffer(tot);
+                    auto* base = static_cast<std::byte*>(ly.buf.p);
+                    CUDA_CHECK(cudaMemcpy(base, h_qb.data() + r * qb_sub_b, qb_sub_b,
+                                          cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(base + off_oa, h_oa.data() + r * oa_sub_b, oa_sub_b,
+                                          cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(base + off_ob, h_ob_slice.data(), ob_sub_b,
+                                          cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(base + off_sk, h_sinks.data() + r * std::size_t(h_sub),
+                                          sk_sub_b, cudaMemcpyHostToDevice));
+                    ly.query_b        = p.query_b;
+                    ly.query_b.n      = h_sub * kLatent;
+                    ly.query_b.qdata  = base;
+                    ly.output_a       = p.output_a;
+                    ly.output_a.n     = ob_k_sub;
+                    ly.output_a.qdata = base + off_oa;
+                    ly.output_b       = p.output_b;
+                    ly.output_b.k     = ob_k_sub;
+                    ly.output_b.qdata = base + off_ob;
+                    ly.sinks          = reinterpret_cast<const float*>(base + off_sk);
+
+                    ly.ring = DeviceBuffer(std::size_t(options.sequences) * kRingBytes);
+                    ly.ring.fill(0);
+                    if (p.kv_source) {
+                        ly.latents_row_bytes =
+                            std::size_t(p.rows) * kernels::kLatentRowBytes;
+                        ly.latents = DeviceBuffer(std::size_t(options.sequences) *
+                                                  ly.latents_row_bytes);
+                        ly.latents.fill(0);
+                    }
+                }
+                std::vector<const void*> g_ptrs(static_cast<std::size_t>(g_sub));
+                for (int g = 0; g < g_sub; ++g) {
+                    g_ptrs[std::size_t(g)] = static_cast<const std::byte*>(ly.output_a.qdata) +
+                                             std::int64_t(g) * output_rank * std::int64_t(oa_rb);
+                }
+                ly.output_groups = DeviceBuffer(g_ptrs.size() * sizeof(void*));
+                ly.output_groups.copy_from_host(g_ptrs.data(), g_ptrs.size() * sizeof(void*));
+            }
+        }
+        attn_tp_ready = true;
+    }
+
+    [[nodiscard]] gguf::MoeRouting attn_tp_group_routing(std::size_t r, int t) const {
+        const AttnTpRank& rk = attn_tp[r];
+        const auto* base = static_cast<const std::int32_t*>(rk.group_routes.p) +
+                           rk.group_routes_at.at(std::size_t(t));
+        gguf::MoeRouting routing;
+        routing.bounds       = base;
+        routing.sorted       = base + attn_tp_groups + 1;
+        routing.active       = routing.sorted + std::int64_t(attn_tp_groups) * t;
+        routing.active_count = routing.active + attn_tp_groups;
+        return routing;
+    }
+
+    void sync_peer_ring(int layer_idx, std::uint32_t seq) {
+        if (!attn_tp_ready || layer_idx < 0) { return; }
+        const int dev0   = device.rank(0).device;
+        const auto* src  = static_cast<const std::uint8_t*>(layers[std::size_t(layer_idx)].ring.p) +
+                           std::size_t(seq) * kRingBytes;
+        for (std::size_t r = 1; r < device.size(); ++r) {
+            auto* dst = static_cast<std::uint8_t*>(
+                            attn_tp[r].layers[std::size_t(layer_idx)].ring.p) +
+                        std::size_t(seq) * kRingBytes;
+            CUDA_CHECK(cudaMemcpyPeerAsync(dst, device.rank(r).device, src, dev0, kRingBytes, stream));
+        }
+    }
+
+    void sync_peer_all_rings(std::uint32_t seq) {
+        if (!attn_tp_ready) { return; }
+        for (std::size_t l = 0; l < layers.size(); ++l) { sync_peer_ring(int(l), seq); }
+    }
+
+    void sync_peer_latents(int layer_idx, std::uint32_t seq, std::size_t j_begin,
+                           std::size_t j_end) {
+        if (!attn_tp_ready || layer_idx < 0 || j_end <= j_begin) { return; }
+        const LayerPlan& p = layers[std::size_t(layer_idx)];
+        if (!p.kv_source) { return; }
+        const int dev0          = device.rank(0).device;
+        const std::size_t bytes = (j_end - j_begin) * kernels::kLatentRowBytes;
+        const auto* src = static_cast<const std::uint8_t*>(p.latents.p) +
+                          std::size_t(seq) * p.latents.row_bytes +
+                          j_begin * kernels::kLatentRowBytes;
+        for (std::size_t r = 1; r < device.size(); ++r) {
+            const AttnTpLayer& ly = attn_tp[r].layers[std::size_t(layer_idx)];
+            auto* dst = static_cast<std::uint8_t*>(ly.latents.p) +
+                        std::size_t(seq) * ly.latents_row_bytes +
+                        j_begin * kernels::kLatentRowBytes;
+            CUDA_CHECK(cudaMemcpyPeerAsync(dst, device.rank(r).device, src, dev0, bytes, stream));
         }
     }
 
@@ -2320,6 +2624,22 @@ struct Executor::Impl {
         ops::detail::gguf_project(x, {&product, 1}, space, on);
         if (scale != nullptr) { kernels::unscale_columns(out, w.n, w.n, t, scale, on); }
     }
+    void project_bf16_on(Tensor& x, const Weight& w, Tensor& out, WorkspaceArena& space,
+                         cudaStream_t on) const {
+        const int t  = x.ne[1];
+        float* scale = nullptr;
+        if (f16_sums(w, t)) {
+            scale = static_cast<float*>(space.alloc_bytes(std::size_t(t) * 4).data);
+            kernels::guard_columns(static_cast<__nv_bfloat16*>(x.data), x.ne[0], t, scale, on);
+        }
+        ops::detail::GgufProduct product;
+        product.weight = &w;
+        product.out    = &out;
+        ops::detail::gguf_project(x, {&product, 1}, space, on);
+        if (scale != nullptr) {
+            kernels::unscale_columns(static_cast<__nv_bfloat16*>(out.data), w.n, w.n, t, scale, on);
+        }
+    }
     // The same into BF16 rows [T][w.n].
     void project_bf16(Tensor& x, const Weight& w, Tensor& out) {
         const int t      = x.ne[1];
@@ -2598,6 +2918,94 @@ struct Executor::Impl {
                   visit);
     }
 
+    void attention_tp_part(std::size_t r, const LayerPlan& p, Tensor qr, const std::int32_t* pos,
+                           const std::int32_t* seq, const std::int32_t* vis, int sequence_scalar,
+                           int window_size, int t, float* y_out, WorkspaceArena& space,
+                           cudaStream_t on, const std::int32_t* rank0_topk = nullptr) {
+        auto inner           = space.scope();
+        const AttnTpRank& rk = attn_tp[r];
+        const AttnTpLayer& ly = rk.layers[std::size_t(p.layer_index)];
+        const int h_sub      = attn_tp_heads;
+        const int g_sub      = attn_tp_groups;
+        const float* freq    = r == 0 ? p.freq
+                                      : static_cast<const float*>(p.ratio > 0 ? rk.freq_compressed.p
+                                                                              : rk.freq_window.p);
+        Tensor q = space.alloc(DType::BF16, {h_sub * kLatent, t});
+        project_bf16_on(qr, ly.query_b, q, space, on);
+        kernels::rotate_heads(static_cast<const __nv_bfloat16*>(q.data), t, h_sub, kLatent, pos,
+                              freq, false, static_cast<__nv_bfloat16*>(q.data), on);
+        Tensor o = space.alloc(DType::BF16, {h_sub * kLatent, t});
+        kernels::AttentionArgs a;
+        if (p.ratio > 0) {
+            if (r == 0) {
+                const LayerPlan& src    = layers[std::size_t(p.kv_from)];
+                a.compressed            = static_cast<const std::uint8_t*>(src.latents.p);
+                a.compressed_seq_stride = std::int64_t(src.latents.row_bytes);
+                a.topk                  = rank0_topk;
+            } else {
+                const AttnTpLayer& src  = rk.layers[std::size_t(p.kv_from)];
+                a.compressed            = static_cast<const std::uint8_t*>(src.latents.p);
+                a.compressed_seq_stride = std::int64_t(src.latents_row_bytes);
+                a.topk                  = static_cast<const std::int32_t*>(rk.topk.p);
+            }
+            a.k = index_topk;
+        }
+        a.q                 = static_cast<const __nv_bfloat16*>(q.data);
+        a.tokens            = t;
+        a.heads             = h_sub;
+        a.positions         = vis;
+        a.sequences         = seq;
+        a.sequence          = sequence_scalar;
+        a.window            = r == 0 ? static_cast<const std::uint8_t*>(p.ring.p)
+                                     : static_cast<const std::uint8_t*>(ly.ring.p);
+        a.window_seq_stride = std::int64_t(kRingBytes);
+        a.ring              = kRing;
+        a.window_size       = window_size;
+        a.window_floor      = 0;
+        a.sinks             = ly.sinks;
+        a.scale             = 1.0f / std::sqrt(float(kLatent));
+        a.splits            = decode_splits;
+        {
+            auto part_scope = space.scope();
+            if (a.splits > 1) {
+                a.partial = static_cast<float*>(
+                    space.alloc_bytes(kernels::sparse_attention_workspace_floats(t, h_sub, a.splits) * 4)
+                        .data);
+            }
+            a.out = static_cast<__nv_bfloat16*>(o.data);
+            kernels::sparse_attention(a, on);
+        }
+        auto* grouped = static_cast<__nv_bfloat16*>(q.data);
+        kernels::attention_output(static_cast<const __nv_bfloat16*>(o.data), t, h_sub, g_sub, pos,
+                                  freq, true, grouped, on);
+        const int latent_rows = g_sub * output_rank;
+        const int group_k     = (h_sub / g_sub) * kLatent;
+        auto* latent = static_cast<float*>(space.alloc_bytes(std::size_t(t) * latent_rows * 4).data);
+        const int pairs = t * g_sub;
+        const auto type = ops::detail::gguf_type(ly.output_a.qtype);
+        float* scale    = nullptr;
+        if (gguf::vector_activation_f16_sums(type)) {
+            scale = static_cast<float*>(space.alloc_bytes(std::size_t(pairs) * 4).data);
+            kernels::guard_columns(grouped, group_k, pairs, scale, on);
+        }
+        void* act = space.alloc_bytes(gguf::vector_activation_bytes(group_k, pairs)).data;
+        gguf::quantize_vector_activation(grouped, group_k, pairs, nullptr, act, on);
+        const gguf::MoeTable table{static_cast<const void* const*>(ly.output_groups.p),
+                                   row_bytes(ly.output_a), output_rank, group_k};
+        gguf::MoeOutput out;
+        out.f32         = latent;
+        const int chunk = t <= 1 ? 1 : t <= 2 ? 2 : t <= 4 ? 4 : 8;
+        gguf::moe_vector_product(type, table, attn_tp_group_routing(r, t), g_sub, 1, 1, act, pairs,
+                                 out, chunk, on);
+        if (scale != nullptr) {
+            kernels::unscale_columns(latent, output_rank, output_rank, pairs, scale, on);
+        }
+        Tensor latent16 = space.alloc(DType::BF16, {latent_rows, t});
+        kernels::f32_to_bf16(latent, static_cast<__nv_bfloat16*>(latent16.data),
+                             std::int64_t(t) * latent_rows, on);
+        project_on(latent16, ly.output_b, y_out, space, on);
+    }
+
     // The attention of a pass, or of a shared prompt pass's prompt chunks (`parts`, each a chunk of
     // its own sequence, their t rows in order from the first part's row): the norms, products and
     // output over every row, and each part's window latents, compressed rows, index selection and
@@ -2639,6 +3047,86 @@ struct Executor::Impl {
         auto* qr32 = alloc<float>(std::size_t(t) * query_rank);
         kernels::rms_rows(qkv, qkv_rows, query_rank, t, p.query_norm, eps,
                           static_cast<__nv_bfloat16*>(qr.data), qr32, stream);
+        if (!chunk && !kv_only && fast_decode_active && attn_tp_ready && p.layer_index >= 0 &&
+            !p.stq && lora == nullptr && parts.size() == 1 && t <= gguf::kMaxVectorColumns) {
+            const auto ring_stride = std::int64_t(kRingBytes);
+            auto* ring             = ring_of(p, 0);
+            kernels::KvPostArgs kv;
+            kv.kv         = qkv + query_rank;
+            kv.kv_stride  = qkv_rows;
+            kv.tokens     = t;
+            kv.norm       = p.kv_norm;
+            kv.eps        = eps;
+            kv.positions  = pos;
+            kv.freq       = p.freq;
+            kv.cache      = ring;
+            kv.seq_stride = ring_stride;
+            kv.sequences  = seq;
+            kv.ring       = kRing;
+            kernels::kv_post(kv, stream);
+            const bool has_lat = p.ratio > 0 && p.kv_source;
+            if (has_lat) { compress_block(p, x32, t, lead); }
+            const bool has_topk = p.ratio > 0 && p.index_source;
+            if (has_topk) {
+                const LayerPlan& source = layers[std::size_t(p.kv_from)];
+                index_block(p, source, qr32, x32, t, lead, topk, candidates);
+            }
+            const std::size_t qr_bytes   = std::size_t(t) * std::size_t(query_rank) * 2;
+            const std::size_t meta_off   = round_up(qr_bytes, kAlign);
+            const std::size_t sync_bytes = kernels::attn_sync_bytes(t, has_lat);
+            const std::size_t topk_off   = meta_off + round_up(sync_bytes, kAlign);
+            const std::size_t topk_bytes =
+                has_topk ? std::size_t(t) * std::size_t(index_topk) * 4 : 0;
+            const std::size_t total_down = has_topk ? topk_off + topk_bytes : meta_off + sync_bytes;
+            void* sync_buf               = workspace->alloc_bytes(sync_bytes).data;
+            kernels::pack_attn_sync(
+                pos, seq, lead.visible, int(lead.sequence), t, ring, ring_stride, kRing,
+                has_lat ? static_cast<const std::uint8_t*>(p.latents.p) : nullptr,
+                has_lat ? std::int64_t(p.latents.row_bytes) : 0, p.ratio, sync_buf, stream);
+            std::array<FastDecodeExchange::DownPiece, 3> pieces{{
+                {qr.data, 0, qr_bytes},
+                {sync_buf, meta_off, sync_bytes},
+                {topk, topk_off, topk_bytes},
+            }};
+            attn_exchange->send_down(
+                std::span<const FastDecodeExchange::DownPiece>(pieces.data(), has_topk ? 3 : 2),
+                all_peer_mask, stream);
+            const std::size_t out_floats = std::size_t(t) * std::size_t(hidden);
+            for (std::size_t r = 1; r < device.size(); ++r) {
+                RankBinding bind(device, r);
+                ExpertPeer& peer      = expert_peers[r];
+                auto peer_scope       = peer.workspace->scope();
+                auto* down            = static_cast<std::byte*>(
+                    attn_exchange->recv_down(r, total_down, peer.stream));
+                auto* meta_ptr        = down + meta_off;
+                AttnTpRank& rk        = attn_tp[r];
+                AttnTpLayer& ly       = rk.layers[std::size_t(p.layer_index)];
+                kernels::unpack_attn_sync(
+                    meta_ptr, t, static_cast<std::uint8_t*>(ly.ring.p), ring_stride, kRing,
+                    has_lat ? static_cast<std::uint8_t*>(ly.latents.p) : nullptr,
+                    has_lat ? std::int64_t(ly.latents_row_bytes) : 0, p.ratio,
+                    has_topk ? reinterpret_cast<const std::int32_t*>(down + topk_off) : nullptr,
+                    has_topk ? static_cast<std::int32_t*>(rk.topk.p) : nullptr,
+                    has_topk ? index_topk : 0, peer.stream);
+                Tensor peer_qr(down, DType::BF16, {query_rank, t});
+                const auto* peer_pos = reinterpret_cast<const std::int32_t*>(meta_ptr + 0);
+                const auto* peer_seq = reinterpret_cast<const std::int32_t*>(meta_ptr + 32);
+                const auto* peer_vis = reinterpret_cast<const std::int32_t*>(meta_ptr + 64);
+                auto* peer_y         = static_cast<float*>(
+                    peer.workspace->alloc_bytes(out_floats * sizeof(float)).data);
+                attention_tp_part(r, p, peer_qr, peer_pos, peer_seq, peer_vis, int(lead.sequence),
+                                  window + lead.extra_window, t, peer_y, *peer.workspace,
+                                  peer.stream);
+                attn_exchange->reply_f32(r, peer_y, out_floats, peer.stream);
+            }
+            auto* y = alloc<float>(out_floats);
+            attention_tp_part(0, p, qr, pos, seq, lead.visible != nullptr ? lead.visible : pos,
+                              int(lead.sequence), window + lead.extra_window, t, y, *workspace,
+                              stream, topk);
+            attn_exchange->collect_add_f32(y, out_floats, all_peer_mask, stream);
+            kernels::hc_post(h, y, c.post, c.comb, t, streams, hidden, stream);
+            return;
+        }
         // The queries of every row (the window latents below do not read them).
         Tensor q, o;
         if (!kv_only) {
@@ -2688,16 +3176,30 @@ struct Executor::Impl {
             kernels::kv_post(kv, stream);
             const float* rows32 = x32 + std::size_t(at) * hidden;
             if (kv_only) {
-                if (p.ratio > 0 && p.kv_source) { compress_block(p, rows32, n, s); }
+                if (p.ratio > 0 && p.kv_source) {
+                    compress_block(p, rows32, n, s);
+                    sync_peer_latents(p.layer_index, s.sequence,
+                                      std::size_t(s.first) / std::size_t(p.ratio),
+                                      std::size_t(s.first + std::uint32_t(n)) / std::size_t(p.ratio));
+                }
                 const int end = int(s.first) + n;
                 kernels::ring_copy(stage_ring, prefill_ring, own, kRing, std::max(0, end - window),
                                    end, stream);
+                sync_peer_ring(p.layer_index, s.sequence);
                 continue;
             }
             std::int32_t* rows_topk = topk == nullptr ? nullptr : topk + std::size_t(at) * index_topk;
             kernels::AttentionArgs a;
             if (p.ratio > 0) {
-                if (p.kv_source) { compress_block(p, rows32, n, s); }
+                if (p.kv_source) {
+                    compress_block(p, rows32, n, s);
+                    if (chunk) {
+                        sync_peer_latents(
+                            p.layer_index, s.sequence,
+                            std::size_t(s.first) / std::size_t(p.ratio),
+                            std::size_t(s.first + std::uint32_t(n)) / std::size_t(p.ratio));
+                    }
+                }
                 const LayerPlan& source = layers[std::size_t(p.kv_from)];
                 if (p.index_source) {
                     index_block(p, source, qr32 + std::size_t(at) * query_rank, rows32, n, s,
@@ -2736,6 +3238,7 @@ struct Executor::Impl {
                 const int end = int(s.first) + n;
                 kernels::ring_copy(stage_ring, prefill_ring, own, kRing, std::max(0, end - window),
                                    end, stream);
+                sync_peer_ring(p.layer_index, s.sequence);
             }
         }
         if (kv_only) { return; }
@@ -3868,16 +4371,18 @@ struct Executor::Impl {
             loop_planes(loops() ? alloc<float>(std::size_t(t) * loop_row_floats()) : nullptr,
                         std::size_t(t));
         std::array<cudaStream_t, FastDecodeExchange::kMaxRanks> fast_streams{};
-        std::uint32_t active_mask = 0;
+        std::uint32_t ep_mask   = 0;
+        std::uint32_t pass_mask = 0;
         if (fast_exchange && !s.chunk && !s.kv_only && s.decoder_row == 0 &&
             t <= gguf::kMaxVectorColumns && !expert_ranges.empty()) {
             fast_streams[0] = stream;
             for (std::size_t r = 1; r < device.size(); ++r) {
                 fast_streams[r] = expert_peers[r].stream;
                 if (expert_ranges[r].second > expert_ranges[r].first) {
-                    active_mask |= (1U << r);
+                    ep_mask |= (1U << r);
                 }
             }
+            pass_mask = ep_mask | (attn_tp_ready ? all_peer_mask : 0U);
         }
         struct FastPassGuard {
             Impl& impl;
@@ -3891,11 +4396,11 @@ struct Executor::Impl {
                 }
             }
         } fast_guard{*this, std::span<const cudaStream_t>(fast_streams.data(), fast_exchange ? device.size() : 0),
-                     active_mask, active_mask != 0};
+                     pass_mask, pass_mask != 0};
         if (fast_guard.active) {
             fast_decode_active = true;
-            fast_peer_mask     = active_mask;
-            fast_exchange->begin_pass(stream, fast_guard.streams, active_mask);
+            fast_peer_mask     = ep_mask;
+            fast_exchange->begin_pass(stream, fast_guard.streams, pass_mask);
         }
         for (std::size_t v = 0; v < visits.size(); ++v) {
             const Visit& visit = visits[v];
@@ -4670,6 +5175,7 @@ struct Executor::Impl {
             spine->copy_lane(spine->lane(sequence, from_checkpoint ? 1 : 0),
                              spine->lane(sequence, to_checkpoint ? 1 : 0), stream);
         }
+        if (!to_checkpoint) { sync_peer_all_rings(sequence); }
     }
 
     void copy_hold_state(std::uint32_t sequence, bool save) {
@@ -4679,6 +5185,7 @@ struct Executor::Impl {
                                        cudaMemcpyDeviceToDevice, stream));
             kept += bytes;
         }
+        if (!save) { sync_peer_all_rings(sequence); }
     }
 
     void copy_branch_state(std::uint32_t sequence, bool save) {
@@ -4688,6 +5195,7 @@ struct Executor::Impl {
                                        cudaMemcpyDeviceToDevice, stream));
             kept += bytes;
         }
+        if (!save) { sync_peer_all_rings(sequence); }
     }
 
     void branches(std::uint32_t sequence, std::span<const std::int32_t> tokens,
@@ -4891,6 +5399,15 @@ struct Executor::Impl {
         }
         compressed(whole, position);
         if (spine) { spine->copy_image(spine->lane(sequence, checkpoint ? 1 : 0), position, copy); }
+        if (!save && !checkpoint && attn_tp_ready) {
+            sync_peer_all_rings(sequence);
+            for (const LayerPlan& p : layers) {
+                if (p.kv_source) {
+                    sync_peer_latents(p.layer_index, sequence, 0,
+                                      std::size_t(position) / std::size_t(p.ratio));
+                }
+            }
+        }
     }
 
     SequenceImage save_image(std::uint32_t sequence, const SequenceSnapshot* at,
