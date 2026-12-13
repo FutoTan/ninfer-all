@@ -2581,17 +2581,38 @@ struct Executor::Impl {
                                             : gguf::matrix_activation_f16_sums(type);
     }
 
+    [[nodiscard]] static bool can_fuse_guard_q8(std::span<const Weight> parts, int k, int t) {
+        if (t <= 0 || t > gguf::kMaxVectorColumns || k % 32 != 0 || k > 8192) { return false; }
+        for (const Weight& w : parts) {
+            if (w.input_columns != nullptr) { return false; }
+            if (gguf::vector_activation_transposed(ops::detail::gguf_type(w.qtype), t)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // The products of `parts` (rows one after another) of the BF16 x [K, T] into FP32 [T][rows]
     // (column stride `stride`), x guarded for F16 sums where a part's activation keeps them
     // (kernels::guard_columns), its product's columns unscaled after. x may be scaled in place.
-    void project(Tensor& x, std::span<const Weight> parts, float* out, int stride, int row = 0) {
+    void project(Tensor& x, std::span<const Weight> parts, float* out, int stride, int row = 0,
+                 const void* quantized_x = nullptr) {
         const int t = x.ne[1];
         bool guard  = false;
         for (const Weight& w : parts) { guard = guard || f16_sums(w, t); }
         float* scale = nullptr;
+        const void* xq = quantized_x;
         if (guard) {
             scale = alloc<float>(t);
-            kernels::guard_columns(static_cast<__nv_bfloat16*>(x.data), x.ne[0], t, scale, stream);
+            if (xq == nullptr && can_fuse_guard_q8(parts, x.ne[0], t)) {
+                void* q8 = workspace->alloc_bytes(gguf::vector_activation_bytes(x.ne[0], t)).data;
+                kernels::guard_and_quantize_vector(static_cast<const __nv_bfloat16*>(x.data),
+                                                   x.ne[0], t, scale, q8, stream);
+                xq = q8;
+            } else {
+                kernels::guard_columns(static_cast<__nv_bfloat16*>(x.data), x.ne[0], t, scale,
+                                       stream);
+            }
         }
         std::vector<ops::detail::GgufProduct> products(parts.size());
         int rows = 0;
@@ -2602,7 +2623,7 @@ struct Executor::Impl {
             products[i].row      = row + rows;
             rows += parts[i].n;
         }
-        ops::detail::gguf_project(x, products, *workspace, stream);
+        ops::detail::gguf_project(x, products, *workspace, stream, xq);
         if (guard) { kernels::unscale_columns(out + row, stride, rows, t, scale, stream); }
     }
     void project(Tensor& x, const Weight& w, float* out, int stride, int row = 0) {
@@ -2611,31 +2632,47 @@ struct Executor::Impl {
     // The same on another rank's workspace and stream: FP32 columns of w.n rows from `out`.
     void project_on(Tensor& x, const Weight& w, float* out, WorkspaceArena& space,
                     cudaStream_t on) const {
-        const int t  = x.ne[1];
-        float* scale = nullptr;
+        const int t    = x.ne[1];
+        float* scale   = nullptr;
+        const void* xq = nullptr;
         if (f16_sums(w, t)) {
             scale = static_cast<float*>(space.alloc_bytes(std::size_t(t) * 4).data);
-            kernels::guard_columns(static_cast<__nv_bfloat16*>(x.data), x.ne[0], t, scale, on);
+            if (can_fuse_guard_q8(std::span<const Weight>(&w, 1), x.ne[0], t)) {
+                void* q8 = space.alloc_bytes(gguf::vector_activation_bytes(x.ne[0], t)).data;
+                kernels::guard_and_quantize_vector(static_cast<const __nv_bfloat16*>(x.data),
+                                                   x.ne[0], t, scale, q8, on);
+                xq = q8;
+            } else {
+                kernels::guard_columns(static_cast<__nv_bfloat16*>(x.data), x.ne[0], t, scale, on);
+            }
         }
         ops::detail::GgufProduct product;
         product.weight   = &w;
         product.f32      = out;
         product.f32_rows = w.n;
-        ops::detail::gguf_project(x, {&product, 1}, space, on);
+        ops::detail::gguf_project(x, {&product, 1}, space, on, xq);
         if (scale != nullptr) { kernels::unscale_columns(out, w.n, w.n, t, scale, on); }
     }
     void project_bf16_on(Tensor& x, const Weight& w, Tensor& out, WorkspaceArena& space,
                          cudaStream_t on) const {
-        const int t  = x.ne[1];
-        float* scale = nullptr;
+        const int t    = x.ne[1];
+        float* scale   = nullptr;
+        const void* xq = nullptr;
         if (f16_sums(w, t)) {
             scale = static_cast<float*>(space.alloc_bytes(std::size_t(t) * 4).data);
-            kernels::guard_columns(static_cast<__nv_bfloat16*>(x.data), x.ne[0], t, scale, on);
+            if (can_fuse_guard_q8(std::span<const Weight>(&w, 1), x.ne[0], t)) {
+                void* q8 = space.alloc_bytes(gguf::vector_activation_bytes(x.ne[0], t)).data;
+                kernels::guard_and_quantize_vector(static_cast<const __nv_bfloat16*>(x.data),
+                                                   x.ne[0], t, scale, q8, on);
+                xq = q8;
+            } else {
+                kernels::guard_columns(static_cast<__nv_bfloat16*>(x.data), x.ne[0], t, scale, on);
+            }
         }
         ops::detail::GgufProduct product;
         product.weight = &w;
         product.out    = &out;
-        ops::detail::gguf_project(x, {&product, 1}, space, on);
+        ops::detail::gguf_project(x, {&product, 1}, space, on, xq);
         if (scale != nullptr) {
             kernels::unscale_columns(static_cast<__nv_bfloat16*>(out.data), w.n, w.n, t, scale, on);
         }
@@ -2645,14 +2682,23 @@ struct Executor::Impl {
         const int t      = x.ne[1];
         const bool guard = f16_sums(w, t);
         float* scale     = nullptr;
+        const void* xq   = nullptr;
         if (guard) {
             scale = alloc<float>(t);
-            kernels::guard_columns(static_cast<__nv_bfloat16*>(x.data), x.ne[0], t, scale, stream);
+            if (can_fuse_guard_q8(std::span<const Weight>(&w, 1), x.ne[0], t)) {
+                void* q8 = workspace->alloc_bytes(gguf::vector_activation_bytes(x.ne[0], t)).data;
+                kernels::guard_and_quantize_vector(static_cast<const __nv_bfloat16*>(x.data),
+                                                   x.ne[0], t, scale, q8, stream);
+                xq = q8;
+            } else {
+                kernels::guard_columns(static_cast<__nv_bfloat16*>(x.data), x.ne[0], t, scale,
+                                       stream);
+            }
         }
         ops::detail::GgufProduct product;
         product.weight = &w;
         product.out    = &out;
-        ops::detail::gguf_project(x, {&product, 1}, *workspace, stream);
+        ops::detail::gguf_project(x, {&product, 1}, *workspace, stream, xq);
         if (guard) {
             kernels::unscale_columns(static_cast<__nv_bfloat16*>(out.data), w.n, w.n, t, scale, stream);
         }
@@ -2984,12 +3030,13 @@ struct Executor::Impl {
         const int pairs = t * g_sub;
         const auto type = ops::detail::gguf_type(ly.output_a.qtype);
         float* scale    = nullptr;
+        void* act       = space.alloc_bytes(gguf::vector_activation_bytes(group_k, pairs)).data;
         if (gguf::vector_activation_f16_sums(type)) {
             scale = static_cast<float*>(space.alloc_bytes(std::size_t(pairs) * 4).data);
-            kernels::guard_columns(grouped, group_k, pairs, scale, on);
+            kernels::guard_and_quantize_vector(grouped, group_k, pairs, scale, act, on);
+        } else {
+            gguf::quantize_vector_activation(grouped, group_k, pairs, nullptr, act, on);
         }
-        void* act = space.alloc_bytes(gguf::vector_activation_bytes(group_k, pairs)).data;
-        gguf::quantize_vector_activation(grouped, group_k, pairs, nullptr, act, on);
         const gguf::MoeTable table{static_cast<const void* const*>(ly.output_groups.p),
                                    row_bytes(ly.output_a), output_rank, group_k};
         gguf::MoeOutput out;
@@ -2997,13 +3044,21 @@ struct Executor::Impl {
         const int chunk = t <= 1 ? 1 : t <= 2 ? 2 : t <= 4 ? 4 : 8;
         gguf::moe_vector_product(type, table, attn_tp_group_routing(r, t), g_sub, 1, 1, act, pairs,
                                  out, chunk, on);
-        if (scale != nullptr) {
-            kernels::unscale_columns(latent, output_rank, output_rank, pairs, scale, on);
+        const bool ob_guard = f16_sums(ly.output_b, t);
+        float* ob_scale =
+            ob_guard ? static_cast<float*>(space.alloc_bytes(std::size_t(t) * 4).data) : nullptr;
+        void* ob_act = space.alloc_bytes(gguf::vector_activation_bytes(latent_rows, t)).data;
+        kernels::unscale_f32_guard_quantize_vector(latent, output_rank, g_sub, t, scale, ob_scale,
+                                                   ob_act, on);
+        gguf::VectorOutput vout;
+        vout.f32           = y_out;
+        vout.column_stride = hidden;
+        gguf::vector_product(ops::detail::gguf_type(ly.output_b.qtype), ly.output_b.qdata,
+                             row_bytes(ly.output_b), ly.output_b.n, ly.output_b.k, ob_act, t, vout,
+                             on);
+        if (ob_scale != nullptr) {
+            kernels::unscale_columns(y_out, hidden, hidden, t, ob_scale, on);
         }
-        Tensor latent16 = space.alloc(DType::BF16, {latent_rows, t});
-        kernels::f32_to_bf16(latent, static_cast<__nv_bfloat16*>(latent16.data),
-                             std::int64_t(t) * latent_rows, on);
-        project_on(latent16, ly.output_b, y_out, space, on);
     }
 
     // The attention of a pass, or of a shared prompt pass's prompt chunks (`parts`, each a chunk of
@@ -3025,8 +3080,18 @@ struct Executor::Impl {
         if (kv_only && !chunk) { throw std::logic_error("deepseek_v41: a key-value-only decode row"); }
         Tensor x          = alloc_bf16(hidden, t);
         auto* x32         = alloc<float>(std::size_t(t) * hidden);
+        bool qkv_guard    = false;
+        if (!p.stq) {
+            for (const Weight& w : p.query_kv) { qkv_guard = qkv_guard || f16_sums(w, t); }
+        }
+        const bool fuse_attn_q8 = !p.stq && lora == nullptr && !qkv_guard &&
+                                  can_fuse_guard_q8(p.query_kv, hidden, t);
+        void* xq_attn =
+            fuse_attn_q8 ? workspace->alloc_bytes(gguf::vector_activation_bytes(hidden, t)).data
+                         : nullptr;
         kernels::hc_pre_norm(h, pre, p.attention_norm, t, streams, hidden, eps,
-                             static_cast<__nv_bfloat16*>(x.data), x32, stream);
+                             fuse_attn_q8 ? nullptr : static_cast<__nv_bfloat16*>(x.data), x32,
+                             stream, nullptr, xq_attn);
         const int qkv_rows = query_rank + kLatent;
         auto* qkv          = alloc<float>(std::size_t(t) * qkv_rows);
         std::array<std::int32_t, 2> qkv_offsets{};
@@ -3036,7 +3101,7 @@ struct Executor::Impl {
             stq_project(p.stq->query_a, x, qkv, qkv_rows);
             stq_project(p.stq->kv, x, qkv, qkv_rows, query_rank);
         } else {
-            project(x, p.query_kv, qkv, qkv_rows);
+            project(x, p.query_kv, qkv, qkv_rows, 0, xq_attn);
         }
         if (u_qkv.data != nullptr) {
             std::array<Tensor, 2> into{plane_rows(qkv, DType::FP32, 0, query_rank, qkv_rows, t),
@@ -3594,9 +3659,15 @@ struct Executor::Impl {
         // Every product of x (the routed and the shared experts' gate and up rows) sees it guarded
         // for F16 sums; the clamped SwiGLU takes the factors back before its nonlinearity. `x32`
         // keeps the unguarded values for the router.
-        auto* scale = alloc<float>(t);
+        auto* scale            = alloc<float>(t);
+        const bool fuse_ffn_q8 = !p.stq && lora == nullptr &&
+                                 can_fuse_guard_q8(p.shared_gate_up, hidden, t);
+        void* xq_ffn =
+            fuse_ffn_q8 ? workspace->alloc_bytes(gguf::vector_activation_bytes(hidden, t)).data
+                        : nullptr;
         kernels::hc_pre_norm(h, pre, p.ffn_norm, t, streams, hidden, eps,
-                             static_cast<__nv_bfloat16*>(x.data), x32, stream, scale);
+                             fuse_ffn_q8 ? nullptr : static_cast<__nv_bfloat16*>(x.data), x32,
+                             stream, scale, xq_ffn);
         auto* y = alloc<float>(std::size_t(t) * hidden);
         // `xq`: x's vector activation when the routed experts quantized it (up to 8 tokens), which
         // the shared expert's gate and up rows read instead of quantizing x a second time.
@@ -3645,7 +3716,7 @@ struct Executor::Impl {
                 expand_updates(u_down, {&lora->shared_down}, down_offset, into);
             }
         };
-        routed(p, x, scale, x32, t, y, shared);
+        routed(p, x, scale, x32, t, y, shared, xq_ffn);
         kernels::hc_post(h, y, c.post, c.comb, t, streams, hidden, stream);
     }
 
@@ -3670,13 +3741,23 @@ struct Executor::Impl {
                      cudaStream_t on) {
         auto scope  = space.scope();
         const int k = p.top_k, w = width, pairs = t * k;
-        const int n     = int(range.second - range.first);
-        const auto take = [&](std::size_t bytes) { return space.alloc_bytes(bytes).data; };
-        auto* mine      = static_cast<std::int32_t*>(take(std::size_t(pairs) * 4));
-        gguf::moe_local_experts(ids, pairs, int(range.first), int(range.second), mine, on);
-        const gguf::MoeRouting routing =
-            gguf::moe_sort_routes(mine, pairs, n, take(gguf::moe_routing_bytes(n, pairs)), on);
-        const bool resident = from.fully_resident();
+        const int n          = int(range.second - range.first);
+        const auto take      = [&](std::size_t bytes) { return space.alloc_bytes(bytes).data; };
+        const bool resident  = from.fully_resident();
+        const bool is_vector = vector_call(p, t);
+        const bool fast_sort = resident && is_vector && pairs <= 64 && n <= 512;
+        std::int32_t* mine   = nullptr;
+        gguf::MoeRouting routing;
+        if (fast_sort) {
+            routing = gguf::moe_local_sort_vector(
+                ids, pairs, int(range.first), int(range.second),
+                take(gguf::moe_routing_bytes(n, pairs)), on);
+        } else {
+            mine = static_cast<std::int32_t*>(take(std::size_t(pairs) * 4));
+            gguf::moe_local_experts(ids, pairs, int(range.first), int(range.second), mine, on);
+            routing = gguf::moe_sort_routes(mine, pairs, n,
+                                            take(gguf::moe_routing_bytes(n, pairs)), on);
+        }
         std::optional<ExpertDelivery::Call> call;
         if (!resident) {
             call = from.begin(std::size_t(p.delivery_layer), mine, std::uint32_t(pairs), on);
@@ -3689,8 +3770,7 @@ struct Executor::Impl {
                                   options.nvfp4_a4};
         const int max_active = std::max(1, std::min(pairs, n));
         auto* gu             = static_cast<float*>(take(std::size_t(pairs) * 2 * w * 4));
-        auto* middle         = static_cast<__nv_bfloat16*>(take(std::size_t(pairs) * w * 2));
-        if (vector_call(p, t)) {
+        if (is_vector) {
             auto* fixed = static_cast<unsigned long long*>(out_part);
             // A wide call's input arrives as BF16 rows: its vector activation is quantized here,
             // as rank 0 quantizes it.
@@ -3710,13 +3790,13 @@ struct Executor::Impl {
             if (resident) {
                 gguf::moe_vector_product(p.gate_up_type, gate_up, routing, max_active, k, k, xq, t,
                                          rows, chunk, on);
-                kernels::clamped_swiglu(gu, 2 * w, pairs, w, config.swiglu_limit, scale, k, middle,
-                                        w, on);
-                gguf::quantize_vector_activation(middle, w, pairs, nullptr, act2, on);
+                kernels::clamped_swiglu_vector(gu, 2 * w, pairs, w, config.swiglu_limit, scale, k,
+                                               act2, on);
                 gguf::moe_vector_product(p.down_type, down, routing, max_active, 1, k, act2, pairs,
                                          out, chunk, on);
                 return;
             }
+            auto* middle = static_cast<__nv_bfloat16*>(take(std::size_t(pairs) * w * 2));
             CUDA_CHECK(cudaMemsetAsync(gu, 0, std::size_t(pairs) * 2 * w * 4, on));
             const auto compute = [&](const std::int32_t* set) {
                 gguf::MoeRouting part = routing;
@@ -3760,6 +3840,7 @@ struct Executor::Impl {
             gguf::moe_matrix_product(p.down_type, down, routing, max_active, pairs, true, act, rows,
                                      on);
         } else {
+            auto* middle = static_cast<__nv_bfloat16*>(take(std::size_t(pairs) * w * 2));
             kernels::clamped_swiglu(gu, 2 * w, pairs, w, config.swiglu_limit, scale, k, middle, w,
                                     on);
             void* act = take(gguf::vector_activation_bytes(w, pairs));
@@ -3922,7 +4003,7 @@ struct Executor::Impl {
     // expert's there), run while missing experts are copied in.
     template <typename Shared>
     void routed(const LayerPlan& p, const Tensor& x, const float* scale, const float* x32, int t,
-                float* y, Shared&& shared) {
+                float* y, Shared&& shared, void* prequantized_xq = nullptr) {
         const int e = p.experts, k = p.top_k, w = width, pairs = t * k;
         auto* logits = alloc<float>(std::size_t(t) * e);
         kernels::gemm_f32(e, t, hidden, p.router, x32, logits, stream);
@@ -3981,8 +4062,12 @@ struct Executor::Impl {
         const bool vector = vector_call(p, t);
         void* xq          = nullptr; // the vector kernels' activation of x
         if (vector) {
-            xq = workspace->alloc_bytes(gguf::vector_activation_bytes(hidden, t)).data;
-            gguf::quantize_vector_activation(xb, hidden, t, nullptr, xq, stream);
+            if (prequantized_xq != nullptr) {
+                xq = prequantized_xq;
+            } else {
+                xq = workspace->alloc_bytes(gguf::vector_activation_bytes(hidden, t)).data;
+                gguf::quantize_vector_activation(xb, hidden, t, nullptr, xq, stream);
+            }
         }
         if (!expert_ranges.empty() && p.delivery_layer >= 0) {
             routed_parallel(p, xb, xq, scale, ids, weights, t, y, shared);

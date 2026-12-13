@@ -6,6 +6,7 @@
 #include "ops/common/route_rank.cuh"
 #include "ops/common/silu.h"
 #include "ops/linear/gguf/matrix_activation.cuh"
+#include "ops/linear/gguf/q8_1_value.cuh"
 
 #include <cublas_v2.h>
 #include <cuda/atomic>
@@ -553,23 +554,51 @@ __global__ void __launch_bounds__(32)
         return __shfl_sync(0xFFFFFFFFu, v, row * S + column);
     };
     float c  = entry ? m_comb * r * a.scale[2] + a.base[2 * S + lane] : 0.0f;
-    float mx = -INFINITY;
-    for (int q = 0; q < S; ++q) { mx = fmaxf(mx, at(c, j, q)); }
-    c         = expf(c - mx);
-    float sum = 0.0f;
-    for (int q = 0; q < S; ++q) { sum += at(c, j, q); }
-    c = c / sum + a.hc_eps;
-    const auto columns = [&] {
-        float column = 0.0f;
-        for (int q = 0; q < S; ++q) { column += at(c, q, k); }
-        c = c / (column + a.hc_eps);
-    };
-    columns();
-    for (int it = 1; it < a.iterations; ++it) {
-        float row = 0.0f;
-        for (int q = 0; q < S; ++q) { row += at(c, j, q); }
-        c = c / (row + a.hc_eps);
+    if (S == 4) {
+        const auto at4 = [&](float v, int row, int column) {
+            return __shfl_sync(0xFFFFFFFFu, v, row * 4 + column);
+        };
+        float mx = -INFINITY;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) { mx = fmaxf(mx, at4(c, j, q)); }
+        c         = expf(c - mx);
+        float sum = 0.0f;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) { sum += at4(c, j, q); }
+        c = c * __frcp_rn(sum) + a.hc_eps;
+        const auto cols4 = [&] {
+            float column = 0.0f;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) { column += at4(c, q, k); }
+            c = c * __frcp_rn(column + a.hc_eps);
+        };
+        cols4();
+        for (int it = 1; it < a.iterations; ++it) {
+            float row = 0.0f;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) { row += at4(c, j, q); }
+            c = c * __frcp_rn(row + a.hc_eps);
+            cols4();
+        }
+    } else {
+        float mx = -INFINITY;
+        for (int q = 0; q < S; ++q) { mx = fmaxf(mx, at(c, j, q)); }
+        c         = expf(c - mx);
+        float sum = 0.0f;
+        for (int q = 0; q < S; ++q) { sum += at(c, j, q); }
+        c = c / sum + a.hc_eps;
+        const auto columns = [&] {
+            float column = 0.0f;
+            for (int q = 0; q < S; ++q) { column += at(c, q, k); }
+            c = c / (column + a.hc_eps);
+        };
         columns();
+        for (int it = 1; it < a.iterations; ++it) {
+            float row = 0.0f;
+            for (int q = 0; q < S; ++q) { row += at(c, j, q); }
+            c = c / (row + a.hc_eps);
+            columns();
+        }
     }
     if (entry) { a.comb[std::int64_t(t) * S * S + lane] = c; }
 }
@@ -594,11 +623,31 @@ __device__ __forceinline__ float4 mix_streams(const float* h, const float* mix, 
 // stream's row after the sum took 5.7 us at 5,120 values and four streams on an RTX 4090.
 constexpr int kPreNormThreads = 256, kPreNormSteps = 8;
 
-template <bool Guarded>
+__device__ __forceinline__ void quantize_q8_1_quad_group(float4 o, int quad_idx, int col,
+                                                         std::int8_t* __restrict__ qs,
+                                                         half2* __restrict__ ds, int hidden) {
+    const float amax = group_max<8>(amax4(o));
+    const float d    = ops::gguf::q8_1_scale(amax);
+    std::int8_t q0, q1, q2, q3;
+    ops::gguf::q8_1_round<true>(o.x, o.y, amax, d, q0, q1);
+    ops::gguf::q8_1_round<true>(o.z, o.w, amax, d, q2, q3);
+    const char4 packed = make_char4(q0, q1, q2, q3);
+    *reinterpret_cast<char4*>(qs + std::int64_t(col) * hidden + 4 * quad_idx) = packed;
+    float sum = (o.x + o.y) + (o.z + o.w);
+    sum += __shfl_xor_sync(0xFFFFFFFFu, sum, 4);
+    sum += __shfl_xor_sync(0xFFFFFFFFu, sum, 2);
+    sum += __shfl_xor_sync(0xFFFFFFFFu, sum, 1);
+    if ((threadIdx.x & 7) == 0) {
+        ds[std::int64_t(col) * (hidden / 32) + quad_idx / 8] = make_half2(d, sum);
+    }
+}
+
+template <bool Guarded, bool Quantize>
 __global__ void hc_pre_norm_kernel(const float* __restrict__ h, const float* __restrict__ mix,
                                    const float* __restrict__ w, int streams, int hidden, float eps,
                                    __nv_bfloat16* __restrict__ out, float* __restrict__ out_f32,
-                                   float* __restrict__ guard_scale) {
+                                   float* __restrict__ guard_scale, std::int8_t* __restrict__ qs,
+                                   half2* __restrict__ ds) {
     const int t     = blockIdx.x;
     const float* ht = h + std::int64_t(t) * streams * hidden;
     const float* mt = mix != nullptr ? mix + std::int64_t(t) * streams : nullptr;
@@ -626,6 +675,7 @@ __global__ void hc_pre_norm_kernel(const float* __restrict__ h, const float* __r
             if (out_f32 != nullptr) {
                 *reinterpret_cast<float4*>(out_f32 + std::int64_t(t) * hidden + 4 * i) = o;
             }
+            if constexpr (Quantize) { quantize_q8_1_quad_group(o, i, t, qs, ds, hidden); }
         }
     } else {
         float largest = 0.0f;
@@ -659,7 +709,8 @@ __global__ void hc_pre_norm_kernel(const float* __restrict__ h, const float* __r
                 k == 0 ? y[s]
                        : bf16r4(make_float4(ldexpf(y[s].x, -k), ldexpf(y[s].y, -k),
                                             ldexpf(y[s].z, -k), ldexpf(y[s].w, -k)));
-            st_bf16x4(out + std::int64_t(t) * hidden + 4 * i, o);
+            if (out != nullptr) { st_bf16x4(out + std::int64_t(t) * hidden + 4 * i, o); }
+            if constexpr (Quantize) { quantize_q8_1_quad_group(o, i, t, qs, ds, hidden); }
         }
     }
 }
@@ -1686,6 +1737,86 @@ __global__ void guard_columns_kernel(__nv_bfloat16* __restrict__ x, int rows, fl
     }
 }
 
+constexpr int kGuardQuantThreads = 512;
+constexpr int kGuardQuantMaxSteps = 16; // up to 8192 rows
+
+__global__ void __launch_bounds__(kGuardQuantThreads)
+    guard_and_quantize_vector_kernel(const __nv_bfloat16* __restrict__ x, int rows,
+                                     float* __restrict__ scale, std::int8_t* __restrict__ qs,
+                                     half2* __restrict__ ds) {
+    const int col               = blockIdx.x;
+    const __nv_bfloat16* column = x + std::int64_t(col) * rows;
+    float vals[kGuardQuantMaxSteps];
+    float largest   = 0.0f;
+    const int steps = (rows + kGuardQuantThreads - 1) / kGuardQuantThreads;
+    for (int s = 0; s < steps; ++s) {
+        const int r = s * kGuardQuantThreads + threadIdx.x;
+        const float v = r < rows ? __bfloat162float(column[r]) : 0.0f;
+        vals[s]       = v;
+        if (r < rows) { largest = fmaxf(largest, fabsf(warp_sum(v))); }
+    }
+    const int k = f16_sum_exponent(block_max(largest));
+    if (threadIdx.x == 0) { scale[col] = ldexpf(1.0f, k); }
+    for (int s = 0; s < steps; ++s) {
+        const int r = s * kGuardQuantThreads + threadIdx.x;
+        if (r < rows) {
+            const float v = k == 0 ? vals[s] : bf16r(ldexpf(vals[s], -k));
+            ops::gguf::quantize_q8_1_value<true>(v, r, col, qs, ds, rows, false);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(kGuardQuantThreads)
+    unscale_f32_guard_quantize_kernel(const float* __restrict__ in, int group_rows, int groups,
+                                      const float* __restrict__ in_scale,
+                                      float* __restrict__ out_scale, std::int8_t* __restrict__ qs,
+                                      half2* __restrict__ ds) {
+    const int t    = blockIdx.x;
+    const int rows = groups * group_rows;
+    const float* col_in = in + std::int64_t(t) * rows;
+    float vals[kGuardQuantMaxSteps];
+    float largest   = 0.0f;
+    const int steps = (rows + kGuardQuantThreads - 1) / kGuardQuantThreads;
+    for (int s = 0; s < steps; ++s) {
+        const int r = s * kGuardQuantThreads + threadIdx.x;
+        float v     = 0.0f;
+        if (r < rows) {
+            v = col_in[r];
+            if (in_scale != nullptr) { v *= in_scale[t * groups + r / group_rows]; }
+            v = bf16r(v);
+        }
+        vals[s] = v;
+        if (out_scale != nullptr && r < rows) { largest = fmaxf(largest, fabsf(warp_sum(v))); }
+    }
+    int k = 0;
+    if (out_scale != nullptr) {
+        k = f16_sum_exponent(block_max(largest));
+        if (threadIdx.x == 0) { out_scale[t] = ldexpf(1.0f, k); }
+    }
+    for (int s = 0; s < steps; ++s) {
+        const int r = s * kGuardQuantThreads + threadIdx.x;
+        if (r < rows) {
+            const float v = k == 0 ? vals[s] : bf16r(ldexpf(vals[s], -k));
+            ops::gguf::quantize_q8_1_value<true>(v, r, t, qs, ds, rows, false);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256)
+    clamped_swiglu_vector_kernel(const float* __restrict__ x, std::int64_t x_stride, int width,
+                                 float limit, const float* __restrict__ scale, int per_token,
+                                 std::int8_t* __restrict__ qs, half2* __restrict__ ds) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= width) { return; }
+    const int row  = blockIdx.y;
+    const float sc = scale != nullptr ? scale[row / per_token] : 1.0f;
+    const float* p = x + std::int64_t(row) * x_stride;
+    const float g  = bf16r(p[i] * sc);
+    const float u  = bf16r(p[width + i] * sc);
+    const float y  = bf16r(ops::portable_silu(fminf(g, limit)) * fminf(fmaxf(u, -limit), limit));
+    ops::gguf::quantize_q8_1_value<true>(y, i, row, qs, ds, width, false);
+}
+
 __device__ __forceinline__ void scale_value(float& v, float s) { v *= s; }
 __device__ __forceinline__ void scale_value(__nv_bfloat16& v, float s) {
     v = __float2bfloat16(__bfloat162float(v) * s);
@@ -2027,21 +2158,41 @@ void hc_mix_split(const HcMixSplitArgs& args, cudaStream_t stream) {
 
 void hc_pre_norm(const float* h, const float* mix, const float* w, int tokens, int streams,
                  int hidden, float eps, __nv_bfloat16* out, float* out_f32, cudaStream_t stream,
-                 float* guard_scale) {
+                 float* guard_scale, void* out_q8) {
     if (hidden % 4 != 0 || hidden / 4 > kPreNormThreads * kPreNormSteps) {
         throw std::invalid_argument("deepseek_v41 hc_pre_norm: at most 8192 values in whole float4s");
     }
-    if (guard_scale != nullptr && (hidden % 32 != 0 || out == nullptr)) {
+    if ((guard_scale != nullptr || out_q8 != nullptr) && hidden % 32 != 0) {
         throw std::invalid_argument(
-            "deepseek_v41 hc_pre_norm: guard_scale requires out and hidden % 32 == 0");
+            "deepseek_v41 hc_pre_norm: guard_scale/out_q8 requires hidden % 32 == 0");
+    }
+    if (guard_scale != nullptr && out == nullptr && out_q8 == nullptr) {
+        throw std::invalid_argument(
+            "deepseek_v41 hc_pre_norm: guard_scale requires out or out_q8");
     }
     if (tokens <= 0) { return; }
+    auto* qs = static_cast<std::int8_t*>(out_q8);
+    half2* ds =
+        out_q8 != nullptr
+            ? reinterpret_cast<half2*>(static_cast<std::uint8_t*>(out_q8) +
+                                       ops::gguf::vector_activation_scales_offset(hidden, tokens))
+            : nullptr;
     if (guard_scale != nullptr) {
-        hc_pre_norm_kernel<true><<<tokens, kPreNormThreads, 0, stream>>>(
-            h, mix, w, streams, hidden, eps, out, out_f32, guard_scale);
+        if (out_q8 != nullptr) {
+            hc_pre_norm_kernel<true, true><<<tokens, kPreNormThreads, 0, stream>>>(
+                h, mix, w, streams, hidden, eps, out, out_f32, guard_scale, qs, ds);
+        } else {
+            hc_pre_norm_kernel<true, false><<<tokens, kPreNormThreads, 0, stream>>>(
+                h, mix, w, streams, hidden, eps, out, out_f32, guard_scale, nullptr, nullptr);
+        }
     } else {
-        hc_pre_norm_kernel<false><<<tokens, kPreNormThreads, 0, stream>>>(
-            h, mix, w, streams, hidden, eps, out, out_f32, nullptr);
+        if (out_q8 != nullptr) {
+            hc_pre_norm_kernel<false, true><<<tokens, kPreNormThreads, 0, stream>>>(
+                h, mix, w, streams, hidden, eps, out, out_f32, nullptr, qs, ds);
+        } else {
+            hc_pre_norm_kernel<false, false><<<tokens, kPreNormThreads, 0, stream>>>(
+                h, mix, w, streams, hidden, eps, out, out_f32, nullptr, nullptr, nullptr);
+        }
     }
     check_launch("hc_pre_norm");
 }
@@ -2262,6 +2413,20 @@ void clamped_swiglu_matrix(const float* x, int pairs, int width, float limit, co
         ClampedSwigluMiddle{x, width, limit, scale, std::max(per_token, 1)}, out, stream);
 }
 
+void clamped_swiglu_vector(const float* x, std::int64_t x_stride, int rows, int width, float limit,
+                           const float* scale, int per_token, void* out_q8, cudaStream_t stream) {
+    if (width % 32 != 0) {
+        throw std::invalid_argument("deepseek_v41 clamped_swiglu_vector: width % 32 != 0");
+    }
+    if (rows <= 0 || width <= 0) { return; }
+    auto* qs  = static_cast<std::int8_t*>(out_q8);
+    auto* ds  = reinterpret_cast<half2*>(static_cast<std::uint8_t*>(out_q8) +
+                                         ops::gguf::vector_activation_scales_offset(width, rows));
+    clamped_swiglu_vector_kernel<<<dim3(blocks_for(width, 256), rows), 256, 0, stream>>>(
+        x, x_stride, width, limit, scale, std::max(per_token, 1), qs, ds);
+    check_launch("clamped_swiglu_vector");
+}
+
 void add_fixed(unsigned long long* sums, const void* products, const std::int32_t* flag,
                std::int64_t n, cudaStream_t stream) {
     if (n <= 0) { return; }
@@ -2300,6 +2465,37 @@ void guard_columns(__nv_bfloat16* x, int rows, int columns, float* scale, cudaSt
         columns <= kGuardNarrowColumns ? std::min(rows, kGuardWideThreads) : kGuardThreads;
     guard_columns_kernel<<<columns, threads, 0, stream>>>(x, rows, scale);
     check_launch("guard_columns");
+}
+
+void guard_and_quantize_vector(const __nv_bfloat16* x, int rows, int columns, float* scale,
+                               void* out_q8, cudaStream_t stream) {
+    if (rows % 32 != 0 || rows > kGuardQuantThreads * kGuardQuantMaxSteps) {
+        throw std::invalid_argument("deepseek_v41 guard_and_quantize_vector: unsupported rows");
+    }
+    if (columns <= 0) { return; }
+    auto* qs = static_cast<std::int8_t*>(out_q8);
+    auto* ds = reinterpret_cast<half2*>(static_cast<std::uint8_t*>(out_q8) +
+                                        ops::gguf::vector_activation_scales_offset(rows, columns));
+    guard_and_quantize_vector_kernel<<<columns, kGuardQuantThreads, 0, stream>>>(x, rows, scale, qs,
+                                                                                 ds);
+    check_launch("guard_and_quantize_vector");
+}
+
+void unscale_f32_guard_quantize_vector(const float* in, int group_rows, int groups, int tokens,
+                                       const float* in_scale, float* out_scale, void* out_q8,
+                                       cudaStream_t stream) {
+    const int rows = groups * group_rows;
+    if (rows % 32 != 0 || rows > kGuardQuantThreads * kGuardQuantMaxSteps) {
+        throw std::invalid_argument(
+            "deepseek_v41 unscale_f32_guard_quantize_vector: unsupported rows");
+    }
+    if (tokens <= 0) { return; }
+    auto* qs = static_cast<std::int8_t*>(out_q8);
+    auto* ds = reinterpret_cast<half2*>(static_cast<std::uint8_t*>(out_q8) +
+                                        ops::gguf::vector_activation_scales_offset(rows, tokens));
+    unscale_f32_guard_quantize_kernel<<<tokens, kGuardQuantThreads, 0, stream>>>(
+        in, group_rows, groups, in_scale, out_scale, qs, ds);
+    check_launch("unscale_f32_guard_quantize_vector");
 }
 
 void unscale_columns(float* out, std::int64_t out_stride, int out_rows, int columns,

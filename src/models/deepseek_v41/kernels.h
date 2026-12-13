@@ -102,7 +102,7 @@ void hc_mix_split(const HcMixSplitArgs& args, cudaStream_t stream);
 // `out_f32` unguarded.
 void hc_pre_norm(const float* h, const float* mix, const float* w, int tokens, int streams,
                  int hidden, float eps, __nv_bfloat16* out, float* out_f32, cudaStream_t stream,
-                 float* guard_scale = nullptr);
+                 float* guard_scale = nullptr, void* out_q8 = nullptr);
 
 // h[t][k] = post[t][k] y[t] + sum_j comb[t][j][k] h[t][j], in place.
 void hc_post(float* h, const float* y, const float* post, const float* comb, int tokens,
@@ -338,6 +338,9 @@ void clamped_swiglu(const float* x, std::int64_t x_stride, int rows, int width, 
 void clamped_swiglu_matrix(const float* x, int pairs, int width, float limit, const float* scale,
                            int per_token, const ops::gguf::MoeMatrixActivation& plan,
                            const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream);
+// Fused clamped_swiglu + quantize_vector_activation (non-transposed planar q8_1) for decode.
+void clamped_swiglu_vector(const float* x, std::int64_t x_stride, int rows, int width, float limit,
+                           const float* scale, int per_token, void* out_q8, cudaStream_t stream);
 
 // y[t] += the routed experts' output: sum_k weights[t * top_k + k] rows[t * top_k + k], or the
 // 2^-32 fixed-point sums fixed[t].
@@ -382,6 +385,15 @@ __host__ __device__ inline int f16_sum_exponent(float largest) {
     return k;
 }
 void guard_columns(__nv_bfloat16* x, int rows, int columns, float* scale, cudaStream_t stream);
+// Fused guard_columns + quantize_vector_activation (non-transposed q8_1) without modifying x.
+// Requires rows % 32 == 0 and rows <= 8192.
+void guard_and_quantize_vector(const __nv_bfloat16* x, int rows, int columns, float* scale,
+                               void* out_q8, cudaStream_t stream);
+// Fused unscale_columns + f32_to_bf16 + optional guard_columns + quantize_vector_activation
+// for output_a -> output_b decode path. Requires (groups * group_rows) % 32 == 0 and <= 8192.
+void unscale_f32_guard_quantize_vector(const float* in, int group_rows, int groups, int tokens,
+                                       const float* in_scale, float* out_scale, void* out_q8,
+                                       cudaStream_t stream);
 void unscale_columns(float* out, std::int64_t out_stride, int out_rows, int columns,
                      const float* scale, cudaStream_t stream);
 void unscale_columns(__nv_bfloat16* out, std::int64_t out_stride, int out_rows, int columns,
