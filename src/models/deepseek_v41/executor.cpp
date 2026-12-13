@@ -4,6 +4,7 @@
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
 #include "core/expert_parallel.h"
+#include "core/fast_decode_exchange.h"
 #include "core/growable_region.h"
 #include "core/image_blocks.h"
 #include "core/pinned_memory.h"
@@ -379,6 +380,10 @@ struct Executor::Impl {
     DeviceBuffer expert_pack; // a call's packed input, on rank 0
     enum class EpPrefillDtype { Bf16, Fp32, Fixed };
     EpPrefillDtype ep_prefill_dtype = EpPrefillDtype::Fixed;
+    std::unique_ptr<FastDecodeExchange> fast_exchange;
+    bool fast_ep_enabled = false;
+    bool fast_decode_active = false;
+    std::uint32_t fast_peer_mask = 0;
     // The head divided over the ranks for calls of up to kMaxVectorColumns logit columns; every
     // rank holds a range of its rows in proportion to its copy bandwidth.
     std::unique_ptr<models::DividedHead> divided_head;
@@ -556,6 +561,9 @@ struct Executor::Impl {
             } else if (std::strcmp(env, "bf16") == 0) {
                 ep_prefill_dtype = EpPrefillDtype::Bf16;
             }
+        }
+        if (const char* env = std::getenv("NINFER_FAST_EP")) {
+            fast_ep_enabled = (std::strcmp(env, "1") == 0);
         }
         const bool rank0_has_experts =
             expert_ranges.empty() || expert_ranges[0].second > expert_ranges[0].first;
@@ -1737,6 +1745,11 @@ struct Executor::Impl {
             std::size_t(t) * hidden * prefill_elem);
         expert_pack            = DeviceBuffer(input);
         expert_exchange        = std::make_unique<ExpertParallelExchange>(device, input, part);
+        if (fast_ep_enabled && device.size() >= 2 && device.size() <= FastDecodeExchange::kMaxRanks) {
+            fast_exchange = std::make_unique<FastDecodeExchange>(
+                device, round_up(expert_input(gguf::kMaxVectorColumns).bytes, kAlign),
+                std::size_t(gguf::kMaxVectorColumns) * std::size_t(hidden));
+        }
         expert_peers.resize(device.size());
         for (std::size_t r = 1; r < device.size(); ++r) {
             RankBinding bind(device, r);
@@ -3275,12 +3288,56 @@ struct Executor::Impl {
                          float* y, Shared&& shared) {
         const std::size_t pairs  = std::size_t(t) * p.top_k;
         const bool is_vec        = vector_call(p, t);
+        const ExpertInput layout = expert_input(t);
+        if (fast_decode_active && fast_exchange && is_vec && t <= gguf::kMaxVectorColumns) {
+            const std::array<FastDecodeExchange::DownPiece, 4> pieces{{
+                {xq, 0, layout.activation},
+                {scale, layout.scale, std::size_t(t) * 4},
+                {ids, layout.ids, pairs * 4},
+                {weights, layout.weights, pairs * 4},
+            }};
+            fast_exchange->send_down(pieces, fast_peer_mask, stream);
+            const std::size_t out_floats = std::size_t(t) * std::size_t(hidden);
+            for (std::size_t r = 1; r < device.size(); ++r) {
+                if (((fast_peer_mask >> r) & 1U) == 0U) { continue; }
+                RankBinding bind(device, r);
+                ExpertPeer& peer = expert_peers[r];
+                auto* input      = static_cast<std::byte*>(
+                    fast_exchange->recv_down(r, layout.bytes, peer.stream));
+                auto* fixed_part = static_cast<unsigned long long*>(expert_exchange->part(r));
+                expert_part(p, *peer.delivery, expert_ranges[r], input,
+                            reinterpret_cast<const __nv_bfloat16*>(input),
+                            reinterpret_cast<const float*>(input + layout.scale),
+                            reinterpret_cast<const std::int32_t*>(input + layout.ids),
+                            reinterpret_cast<const float*>(input + layout.weights), t, fixed_part,
+                            *peer.workspace, peer.stream);
+                fast_exchange->reply_fixed_and_f32(r, fixed_part, nullptr, out_floats, peer.stream);
+            }
+            const bool rank0_active = expert_ranges[0].second > expert_ranges[0].first;
+            unsigned long long* local_fixed = nullptr;
+            if (rank0_active) {
+                local_fixed = static_cast<unsigned long long*>(
+                    workspace->alloc_bytes(out_floats * 8).data);
+                expert_part(p, *delivery, expert_ranges[0], xq, xb, scale, ids, weights, t,
+                            local_fixed, *workspace, stream);
+            }
+            shared(xq);
+            if (rank0_active) {
+                kernels::MoeCombineArgs combine;
+                combine.y      = y;
+                combine.tokens = t;
+                combine.hidden = hidden;
+                combine.fixed  = local_fixed;
+                kernels::moe_combine(combine, stream);
+            }
+            fast_exchange->collect_add_f32(y, out_floats, fast_peer_mask, stream);
+            return;
+        }
         const std::size_t elem_b = is_vec ? 8
                                           : (ep_prefill_dtype == EpPrefillDtype::Bf16 ? 2
                                              : ep_prefill_dtype == EpPrefillDtype::Fp32 ? 4
                                                                                         : 8);
         const std::size_t part   = std::size_t(t) * hidden * elem_b;
-        const ExpertInput layout = expert_input(t);
         auto* pack               = static_cast<std::byte*>(expert_pack.p);
         CUDA_CHECK(cudaMemcpyAsync(pack, t <= gguf::kMaxVectorColumns ? xq : xb, layout.activation,
                                    cudaMemcpyDeviceToDevice, stream));
@@ -3810,6 +3867,36 @@ struct Executor::Impl {
         const LoopPlanes planes =
             loop_planes(loops() ? alloc<float>(std::size_t(t) * loop_row_floats()) : nullptr,
                         std::size_t(t));
+        std::array<cudaStream_t, FastDecodeExchange::kMaxRanks> fast_streams{};
+        std::uint32_t active_mask = 0;
+        if (fast_exchange && !s.chunk && !s.kv_only && s.decoder_row == 0 &&
+            t <= gguf::kMaxVectorColumns && !expert_ranges.empty()) {
+            fast_streams[0] = stream;
+            for (std::size_t r = 1; r < device.size(); ++r) {
+                fast_streams[r] = expert_peers[r].stream;
+                if (expert_ranges[r].second > expert_ranges[r].first) {
+                    active_mask |= (1U << r);
+                }
+            }
+        }
+        struct FastPassGuard {
+            Impl& impl;
+            std::span<const cudaStream_t> streams;
+            std::uint32_t mask = 0;
+            bool active        = false;
+            ~FastPassGuard() {
+                if (active) {
+                    impl.fast_decode_active = false;
+                    impl.fast_peer_mask     = 0;
+                }
+            }
+        } fast_guard{*this, std::span<const cudaStream_t>(fast_streams.data(), fast_exchange ? device.size() : 0),
+                     active_mask, active_mask != 0};
+        if (fast_guard.active) {
+            fast_decode_active = true;
+            fast_peer_mask     = active_mask;
+            fast_exchange->begin_pass(stream, fast_guard.streams, active_mask);
+        }
         for (std::size_t v = 0; v < visits.size(); ++v) {
             const Visit& visit = visits[v];
             const auto l       = std::size_t(visit.layer);
@@ -3853,6 +3940,12 @@ struct Executor::Impl {
                                       s.chunk ? chunk_lanes(s.sequence, part.t)
                                               : row_lanes(s.row + r, part.t)};
             loop_exit(visit, hr, part.t, rows, std::span(&segment, 1));
+        }
+        if (fast_guard.active) {
+            fast_exchange->end_pass(stream, fast_guard.streams, fast_guard.mask);
+            fast_decode_active = false;
+            fast_peer_mask     = 0;
+            fast_guard.active  = false;
         }
         image_mask = images;
         if (!s.kv_only) {
