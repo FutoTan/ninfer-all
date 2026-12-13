@@ -419,6 +419,7 @@ struct ExpertDelivery::Impl {
     ExpertDeliveryMemory allocation;
     bool released = false;
     bool all_resident = false;
+
     [[nodiscard]] bool can_preload_all() const noexcept {
         if (options.elastic || released || pools.empty()) { return false; }
         for (const auto& pool : pools) {
@@ -2346,7 +2347,7 @@ void ExpertDelivery::invalidate() {
     p.previous_layer = -1;
     p.previous_wide  = false;
     p.last_narrow = -1;
-    p.all_resident = false;
+    p.all_resident   = false;
     if (p.host_flag) {
         *static_cast<std::int32_t*>(p.host_flag->data()) = 0;
         p.cpu_flag.fill();

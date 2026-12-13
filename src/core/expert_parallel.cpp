@@ -27,8 +27,7 @@ void destroy_ev(cudaEvent_t& ev) noexcept {
 
 ExpertParallelExchange::ExpertParallelExchange(const DeviceContext& context,
                                                std::size_t input_bytes, std::size_t part_bytes)
-    : root_device_(context.size() > 0 ? context.rank(0).device : 0),
-      input_bytes_(input_bytes),
+    : root_device_(context.size() > 0 ? context.rank(0).device : 0), input_bytes_(input_bytes),
       part_bytes_(part_bytes) {
     if (context.size() < 2) {
         throw std::invalid_argument("expert parallelism needs at least two ranks");
@@ -100,8 +99,7 @@ std::size_t ExpertParallelExchange::send(const void* source, std::size_t bytes,
             CUDA_CHECK(cudaStreamWaitEvent(stream, peers_[r].drained[slot][piece], 0));
         }
     }
-    const std::size_t pieces =
-        bytes < kLinkMinimumPipelinedBytes ? 1 : kLinkPipelineDepth;
+    const std::size_t pieces      = bytes < kLinkMinimumPipelinedBytes ? 1 : kLinkPipelineDepth;
     target.pieces                 = pieces;
     const std::size_t piece_bytes = (bytes + pieces - 1) / pieces;
     for (std::size_t piece = 0; piece < pieces; ++piece) {
@@ -119,8 +117,8 @@ std::size_t ExpertParallelExchange::send(const void* source, std::size_t bytes,
 
 void* ExpertParallelExchange::receive(std::size_t rank, std::size_t bytes, std::size_t slot,
                                       cudaStream_t stream) {
-    Peer& peer             = peers_.at(rank);
-    const DownSlot& source = down_slots_.at(slot);
+    Peer& peer                    = peers_.at(rank);
+    const DownSlot& source        = down_slots_.at(slot);
     const std::size_t pieces      = source.pieces;
     const std::size_t piece_bytes = (bytes + pieces - 1) / pieces;
     DeviceBinding bind(peer.device);

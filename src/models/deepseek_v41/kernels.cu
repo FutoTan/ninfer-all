@@ -1871,8 +1871,9 @@ __global__ void pack_attn_sync_kernel(const std::int32_t* __restrict__ pos,
     for (int t = 0; t < tokens; ++t) {
         const int p = pos[t];
         const int s = seq != nullptr ? seq[t] : seq_scalar;
-        const auto* src = reinterpret_cast<const uint4*>(
-            ring + std::int64_t(s) * ring_seq_stride + std::int64_t(p % ring_mod) * kWindowRowBytes);
+        const auto* src =
+            reinterpret_cast<const uint4*>(ring + std::int64_t(s) * ring_seq_stride +
+                                           std::int64_t(p % ring_mod) * kWindowRowBytes);
         auto* dst = reinterpret_cast<uint4*>(out_buf + kAttnSyncMetaBytes +
                                              std::int64_t(t) * kWindowRowBytes);
         for (int q = threadIdx.x; q < kRingQuads; q += blockDim.x) { dst[q] = src[q]; }
@@ -1904,16 +1905,17 @@ __global__ void unpack_attn_sync_kernel(const std::uint8_t* __restrict__ in_buf,
         const int s     = seq_in[t];
         const auto* src = reinterpret_cast<const uint4*>(in_buf + kAttnSyncMetaBytes +
                                                          std::int64_t(t) * kWindowRowBytes);
-        auto* dst = reinterpret_cast<uint4*>(peer_ring + std::int64_t(s) * ring_seq_stride +
-                                             std::int64_t(p % ring_mod) * kWindowRowBytes);
+        auto* dst       = reinterpret_cast<uint4*>(peer_ring + std::int64_t(s) * ring_seq_stride +
+                                                   std::int64_t(p % ring_mod) * kWindowRowBytes);
         for (int q = threadIdx.x; q < kRingQuads; q += blockDim.x) { dst[q] = src[q]; }
         if (peer_latents != nullptr && (p + 1) % ratio == 0) {
             const int j      = (p + 1) / ratio - 1;
             const auto* lsrc = reinterpret_cast<const uint4*>(
                 in_buf + kAttnSyncMetaBytes + std::int64_t(tokens) * kWindowRowBytes +
                 std::int64_t(t) * kLatentRowBytes);
-            auto* ldst = reinterpret_cast<uint4*>(peer_latents + std::int64_t(s) * latent_seq_stride +
-                                                  std::int64_t(j) * kLatentRowBytes);
+            auto* ldst =
+                reinterpret_cast<uint4*>(peer_latents + std::int64_t(s) * latent_seq_stride +
+                                         std::int64_t(j) * kLatentRowBytes);
             for (int q = threadIdx.x; q < kLatentQuads; q += blockDim.x) { ldst[q] = lsrc[q]; }
         }
     }
@@ -2375,10 +2377,9 @@ void pack_attn_sync(const std::int32_t* pos, const std::int32_t* seq, const std:
     if (tokens <= 0 || tokens > 8) {
         throw std::invalid_argument("deepseek_v41 pack_attn_sync: tokens must be 1..8");
     }
-    pack_attn_sync_kernel<<<1, 256, 0, stream>>>(pos, seq, vis, sequence_scalar, tokens, ring,
-                                                 ring_seq_stride, ring_mod, latents,
-                                                 latent_seq_stride, ratio,
-                                                 static_cast<std::uint8_t*>(out_buf));
+    pack_attn_sync_kernel<<<1, 256, 0, stream>>>(
+        pos, seq, vis, sequence_scalar, tokens, ring, ring_seq_stride, ring_mod, latents,
+        latent_seq_stride, ratio, static_cast<std::uint8_t*>(out_buf));
     check_launch("pack_attn_sync");
 }
 

@@ -243,10 +243,10 @@ void add_fixed_parts(unsigned long long* sums, const unsigned long long* const* 
                      std::int64_t n, cudaStream_t stream);
 void add_fixed_parts_to_f32(float* y, const unsigned long long* const* parts, int count,
                             std::int64_t n, cudaStream_t stream);
-void add_bf16_parts_to_f32(float* y, const __nv_bfloat16* const* parts, int count,
-                           std::int64_t n, cudaStream_t stream);
-void add_f32_parts_to_f32(float* y, const float* const* parts, int count,
-                          std::int64_t n, cudaStream_t stream);
+void add_bf16_parts_to_f32(float* y, const __nv_bfloat16* const* parts, int count, std::int64_t n,
+                           cudaStream_t stream);
+void add_f32_parts_to_f32(float* y, const float* const* parts, int count, std::int64_t n,
+                          cudaStream_t stream);
 
 // One projection of every expert: expert e's `rows` rows of `k` values start at experts[e].
 struct MoeTable {

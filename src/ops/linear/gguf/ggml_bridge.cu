@@ -931,9 +931,8 @@ __global__ void weighted_rows_float_kernel(const float* __restrict__ rows,
         for (int k = 0; k < per_token; ++k) {
             const std::int64_t p = first + k;
             if (ids[p] < 0) { continue; }
-            const float w = weights[p];
-            const float4 v =
-                *reinterpret_cast<const float4*>(rows + p * row_values + q * 4);
+            const float w  = weights[p];
+            const float4 v = *reinterpret_cast<const float4*>(rows + p * row_values + q * 4);
             sum.x += w * v.x;
             sum.y += w * v.y;
             sum.z += w * v.z;
@@ -946,8 +945,8 @@ __global__ void weighted_rows_float_kernel(const float* __restrict__ rows,
             const __nv_bfloat162 lo = __floats2bfloat162_rn(sum.x, sum.y);
             const __nv_bfloat162 hi = __floats2bfloat162_rn(sum.z, sum.w);
             uint2 packed;
-            packed.x = *reinterpret_cast<const unsigned*>(&lo);
-            packed.y = *reinterpret_cast<const unsigned*>(&hi);
+            packed.x                             = *reinterpret_cast<const unsigned*>(&lo);
+            packed.y                             = *reinterpret_cast<const unsigned*>(&hi);
             *reinterpret_cast<uint2*>(out + dst) = packed;
         }
     }
@@ -1073,8 +1072,8 @@ void moe_weighted_rows_bf16(const float* rows, const std::int32_t* ids, const fl
     if (tokens <= 0 || per_token <= 0 || row_values <= 0) {
         throw std::invalid_argument("gguf moe_weighted_rows_bf16: invalid shape");
     }
-    weighted_rows_float_kernel<__nv_bfloat16><<<tokens, 256, 0, stream>>>(
-        rows, ids, weights, per_token, row_values, out);
+    weighted_rows_float_kernel<__nv_bfloat16>
+        <<<tokens, 256, 0, stream>>>(rows, ids, weights, per_token, row_values, out);
     detail::check(cudaGetLastError(), "moe_weighted_rows_bf16 launch");
 }
 
@@ -1084,8 +1083,8 @@ void moe_weighted_rows_f32(const float* rows, const std::int32_t* ids, const flo
     if (tokens <= 0 || per_token <= 0 || row_values <= 0) {
         throw std::invalid_argument("gguf moe_weighted_rows_f32: invalid shape");
     }
-    weighted_rows_float_kernel<float><<<tokens, 256, 0, stream>>>(
-        rows, ids, weights, per_token, row_values, out);
+    weighted_rows_float_kernel<float>
+        <<<tokens, 256, 0, stream>>>(rows, ids, weights, per_token, row_values, out);
     detail::check(cudaGetLastError(), "moe_weighted_rows_f32 launch");
 }
 
@@ -1115,8 +1114,8 @@ void add_fixed_parts_to_f32(float* y, const unsigned long long* const* parts, in
     detail::check(cudaGetLastError(), "add_fixed_parts_to_f32 launch");
 }
 
-void add_bf16_parts_to_f32(float* y, const __nv_bfloat16* const* parts, int count,
-                           std::int64_t n, cudaStream_t stream) {
+void add_bf16_parts_to_f32(float* y, const __nv_bfloat16* const* parts, int count, std::int64_t n,
+                           cudaStream_t stream) {
     if (count < 0 || count > kMaxFixedParts || n < 0) {
         throw std::invalid_argument("gguf add_bf16_parts_to_f32: 0..8 parts");
     }
@@ -1125,13 +1124,13 @@ void add_bf16_parts_to_f32(float* y, const __nv_bfloat16* const* parts, int coun
     packed.count = count;
     for (int j = 0; j < count; ++j) { packed.part[j] = parts[j]; }
     const std::int64_t work = (n / 4) + (n % 4);
-    add_typed_parts_to_f32_kernel<__nv_bfloat16><<<unsigned((work + 255) / 256), 256, 0, stream>>>(
-        y, packed, n);
+    add_typed_parts_to_f32_kernel<__nv_bfloat16>
+        <<<unsigned((work + 255) / 256), 256, 0, stream>>>(y, packed, n);
     detail::check(cudaGetLastError(), "add_bf16_parts_to_f32 launch");
 }
 
-void add_f32_parts_to_f32(float* y, const float* const* parts, int count,
-                          std::int64_t n, cudaStream_t stream) {
+void add_f32_parts_to_f32(float* y, const float* const* parts, int count, std::int64_t n,
+                          cudaStream_t stream) {
     if (count < 0 || count > kMaxFixedParts || n < 0) {
         throw std::invalid_argument("gguf add_f32_parts_to_f32: 0..8 parts");
     }
@@ -1140,8 +1139,8 @@ void add_f32_parts_to_f32(float* y, const float* const* parts, int count,
     packed.count = count;
     for (int j = 0; j < count; ++j) { packed.part[j] = parts[j]; }
     const std::int64_t work = (n / 4) + (n % 4);
-    add_typed_parts_to_f32_kernel<float><<<unsigned((work + 255) / 256), 256, 0, stream>>>(
-        y, packed, n);
+    add_typed_parts_to_f32_kernel<float>
+        <<<unsigned((work + 255) / 256), 256, 0, stream>>>(y, packed, n);
     detail::check(cudaGetLastError(), "add_f32_parts_to_f32 launch");
 }
 
