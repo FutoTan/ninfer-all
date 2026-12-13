@@ -11,10 +11,10 @@
 namespace ninfer {
 namespace {
 
-constexpr std::size_t kAlignBytes         = 256;
-constexpr unsigned long long kTimeoutNs   = 15'000'000'000ULL;
-constexpr int kDownThreads                = 512;
-constexpr int kUpThreads                  = 256;
+constexpr std::size_t kAlignBytes       = 256;
+constexpr unsigned long long kTimeoutNs = 15'000'000'000ULL;
+constexpr int kDownThreads              = 512;
+constexpr int kUpThreads                = 256;
 
 constexpr std::size_t round_up_bytes(std::size_t v, std::size_t a) noexcept {
     return (v + a - 1) / a * a;
@@ -24,7 +24,8 @@ constexpr std::size_t round_up_bytes(std::size_t v, std::size_t a) noexcept {
 struct FastHostHeader {
     alignas(128) std::uint64_t down_flag[2][16];
     alignas(128) std::uint64_t drained_flag[2][FastDecodeExchange::kMaxRanks][16];
-    alignas(128) std::uint64_t up_flag[2][FastDecodeExchange::kMaxRanks][FastDecodeExchange::kUpBlocks][16];
+    alignas(128)
+        std::uint64_t up_flag[2][FastDecodeExchange::kMaxRanks][FastDecodeExchange::kUpBlocks][16];
     alignas(128) std::uint64_t collect_flag[2][FastDecodeExchange::kUpBlocks][16];
 };
 
@@ -67,21 +68,24 @@ __global__ void __launch_bounds__(kDownThreads) fast_send_down_kernel(SendDownAr
     // Wait for all active peers to finish draining this slot from epoch e - 2.
     if (e > 2ULL) {
         const unsigned r = threadIdx.x;
-        if (r >= 1U && r < FastDecodeExchange::kMaxRanks && ((a.active_peer_mask >> r) & 1U) != 0U) {
-            await_u64(reinterpret_cast<const volatile std::uint64_t*>(&hdr->drained_flag[slot][r][0]),
-                      e - 2ULL, "send_down/drained");
+        if (r >= 1U && r < FastDecodeExchange::kMaxRanks &&
+            ((a.active_peer_mask >> r) & 1U) != 0U) {
+            await_u64(
+                reinterpret_cast<const volatile std::uint64_t*>(&hdr->drained_flag[slot][r][0]),
+                e - 2ULL, "send_down/drained");
         }
         __syncthreads();
     }
 
-    std::uint8_t* dst_base = a.host_base + a.down_buf_offset + static_cast<std::size_t>(slot) * a.down_stride;
+    std::uint8_t* dst_base =
+        a.host_base + a.down_buf_offset + static_cast<std::size_t>(slot) * a.down_stride;
     for (int p = 0; p < a.piece_count; ++p) {
         const auto* src         = static_cast<const std::uint8_t*>(a.pieces[p].src);
         std::uint8_t* dst       = dst_base + a.pieces[p].dst_offset;
         const std::size_t bytes = a.pieces[p].bytes;
-        const bool vec16 = ((reinterpret_cast<std::uintptr_t>(src) |
-                             reinterpret_cast<std::uintptr_t>(dst)) &
-                            15U) == 0U;
+        const bool vec16 =
+            ((reinterpret_cast<std::uintptr_t>(src) | reinterpret_cast<std::uintptr_t>(dst)) &
+             15U) == 0U;
         std::size_t tail = 0;
         if (vec16) {
             const std::size_t quads = bytes / 16U;
@@ -108,7 +112,8 @@ __global__ void __launch_bounds__(kDownThreads) fast_send_down_kernel(SendDownAr
 __global__ void __launch_bounds__(kDownThreads)
     fast_recv_down_kernel(std::uint8_t* __restrict__ host_base, std::size_t down_buf_offset,
                           std::size_t down_stride, std::uint8_t* __restrict__ dst,
-                          std::size_t total_bytes, int rank, std::uint64_t* __restrict__ dev_epoch) {
+                          std::size_t total_bytes, int rank,
+                          std::uint64_t* __restrict__ dev_epoch) {
     auto* hdr             = reinterpret_cast<FastHostHeader*>(host_base);
     const std::uint64_t e = dev_epoch[0] + 1ULL;
     const int slot        = static_cast<int>(e & 1ULL);
@@ -120,7 +125,8 @@ __global__ void __launch_bounds__(kDownThreads)
     }
     __syncthreads();
 
-    const std::uint8_t* src = host_base + down_buf_offset + static_cast<std::size_t>(slot) * down_stride;
+    const std::uint8_t* src =
+        host_base + down_buf_offset + static_cast<std::size_t>(slot) * down_stride;
     const std::size_t quads = total_bytes / 16U;
     for (std::size_t i = threadIdx.x; i < quads; i += blockDim.x) {
         reinterpret_cast<uint4*>(dst)[i] = __ldcv(reinterpret_cast<const uint4*>(src) + i);
@@ -152,16 +158,18 @@ __global__ void __launch_bounds__(kUpThreads)
 
     if (e > 2ULL) {
         if (threadIdx.x == 0) {
-            await_u64(reinterpret_cast<const volatile std::uint64_t*>(&hdr->collect_flag[slot][b][0]),
-                      e - 2ULL, "reply_fixed/collect");
+            await_u64(
+                reinterpret_cast<const volatile std::uint64_t*>(&hdr->collect_flag[slot][b][0]),
+                e - 2ULL, "reply_fixed/collect");
         }
         __syncthreads();
     }
 
-    auto* dst = reinterpret_cast<float4*>(
-        host_base + up_buf_offset +
-        (static_cast<std::size_t>(slot) * FastDecodeExchange::kMaxRanks + static_cast<std::size_t>(rank)) *
-            up_stride);
+    auto* dst =
+        reinterpret_cast<float4*>(host_base + up_buf_offset +
+                                  (static_cast<std::size_t>(slot) * FastDecodeExchange::kMaxRanks +
+                                   static_cast<std::size_t>(rank)) *
+                                      up_stride);
     const std::size_t quads = count / 4U;
     const std::size_t q_lo  = (quads * static_cast<std::size_t>(b)) / FastDecodeExchange::kUpBlocks;
     const std::size_t q_hi =
@@ -175,21 +183,20 @@ __global__ void __launch_bounds__(kUpThreads)
             const ulonglong2 lo = f2[2 * q];
             const ulonglong2 hi = f2[2 * q + 1];
             const float4 ex     = e4[q];
-            dst[q]              = make_float4(
-                static_cast<float>(static_cast<std::int64_t>(lo.x)) * kScale + ex.x,
-                static_cast<float>(static_cast<std::int64_t>(lo.y)) * kScale + ex.y,
-                static_cast<float>(static_cast<std::int64_t>(hi.x)) * kScale + ex.z,
-                static_cast<float>(static_cast<std::int64_t>(hi.y)) * kScale + ex.w);
+            dst[q] =
+                make_float4(static_cast<float>(static_cast<std::int64_t>(lo.x)) * kScale + ex.x,
+                            static_cast<float>(static_cast<std::int64_t>(lo.y)) * kScale + ex.y,
+                            static_cast<float>(static_cast<std::int64_t>(hi.x)) * kScale + ex.z,
+                            static_cast<float>(static_cast<std::int64_t>(hi.y)) * kScale + ex.w);
         }
     } else {
         for (std::size_t q = q_lo + threadIdx.x; q < q_hi; q += blockDim.x) {
             const ulonglong2 lo = f2[2 * q];
             const ulonglong2 hi = f2[2 * q + 1];
-            dst[q]              = make_float4(
-                static_cast<float>(static_cast<std::int64_t>(lo.x)) * kScale,
-                static_cast<float>(static_cast<std::int64_t>(lo.y)) * kScale,
-                static_cast<float>(static_cast<std::int64_t>(hi.x)) * kScale,
-                static_cast<float>(static_cast<std::int64_t>(hi.y)) * kScale);
+            dst[q] = make_float4(static_cast<float>(static_cast<std::int64_t>(lo.x)) * kScale,
+                                 static_cast<float>(static_cast<std::int64_t>(lo.y)) * kScale,
+                                 static_cast<float>(static_cast<std::int64_t>(hi.x)) * kScale,
+                                 static_cast<float>(static_cast<std::int64_t>(hi.y)) * kScale);
         }
     }
 
@@ -212,16 +219,18 @@ __global__ void __launch_bounds__(kUpThreads)
 
     if (e > 2ULL) {
         if (threadIdx.x == 0) {
-            await_u64(reinterpret_cast<const volatile std::uint64_t*>(&hdr->collect_flag[slot][b][0]),
-                      e - 2ULL, "reply_f32/collect");
+            await_u64(
+                reinterpret_cast<const volatile std::uint64_t*>(&hdr->collect_flag[slot][b][0]),
+                e - 2ULL, "reply_f32/collect");
         }
         __syncthreads();
     }
 
-    auto* dst = reinterpret_cast<float4*>(
-        host_base + up_buf_offset +
-        (static_cast<std::size_t>(slot) * FastDecodeExchange::kMaxRanks + static_cast<std::size_t>(rank)) *
-            up_stride);
+    auto* dst =
+        reinterpret_cast<float4*>(host_base + up_buf_offset +
+                                  (static_cast<std::size_t>(slot) * FastDecodeExchange::kMaxRanks +
+                                   static_cast<std::size_t>(rank)) *
+                                      up_stride);
     const auto* s4          = reinterpret_cast<const float4*>(src);
     const std::size_t quads = count / 4U;
     const std::size_t q_lo  = (quads * static_cast<std::size_t>(b)) / FastDecodeExchange::kUpBlocks;
@@ -306,8 +315,7 @@ void destroy_event(cudaEvent_t& ev) noexcept {
 
 FastDecodeExchange::FastDecodeExchange(const DeviceContext& context, std::size_t max_down_bytes,
                                        std::size_t max_up_floats)
-    : ranks_(context.size()),
-      max_down_bytes_(round_up_bytes(max_down_bytes, kAlignBytes)),
+    : ranks_(context.size()), max_down_bytes_(round_up_bytes(max_down_bytes, kAlignBytes)),
       max_up_floats_(max_up_floats) {
     if (ranks_ < 2 || ranks_ > kMaxRanks) {
         throw std::invalid_argument("FastDecodeExchange: rank count must be 2..8");
@@ -321,8 +329,8 @@ FastDecodeExchange::FastDecodeExchange(const DeviceContext& context, std::size_t
     up_stride_       = round_up_bytes(max_up_floats_ * sizeof(float), kAlignBytes);
     const std::size_t total_host_bytes = up_buf_offset_ + 2U * kMaxRanks * up_stride_;
 
-    CUDA_CHECK(cudaHostAlloc(&host_mem_, total_host_bytes,
-                             cudaHostAllocPortable | cudaHostAllocMapped));
+    CUDA_CHECK(
+        cudaHostAlloc(&host_mem_, total_host_bytes, cudaHostAllocPortable | cudaHostAllocMapped));
     std::memset(host_mem_, 0, total_host_bytes);
 
     for (std::size_t r = 0; r < ranks_; ++r) {
@@ -406,7 +414,8 @@ void FastDecodeExchange::send_down(std::span<const DownPiece> pieces,
     args.down_stride      = down_stride_;
     args.dev_epoch        = static_cast<std::uint64_t*>(epochs_[0].p);
     for (std::size_t i = 0; i < pieces.size(); ++i) {
-        if (pieces[i].dst_offset + pieces[i].bytes > max_down_bytes_ || (pieces[i].bytes % 4) != 0) {
+        if (pieces[i].dst_offset + pieces[i].bytes > max_down_bytes_ ||
+            (pieces[i].bytes % 4) != 0) {
             throw std::invalid_argument("FastDecodeExchange::send_down: piece out of range");
         }
         args.pieces[i] = pieces[i];
@@ -456,8 +465,7 @@ void FastDecodeExchange::reply_f32(std::size_t rank, const float* src, std::size
 }
 
 void FastDecodeExchange::collect_add_f32(float* y, std::size_t count,
-                                         std::uint32_t active_peer_mask,
-                                         cudaStream_t root_stream) {
+                                         std::uint32_t active_peer_mask, cudaStream_t root_stream) {
     if (count > max_up_floats_ || (count % 4) != 0) {
         throw std::invalid_argument("FastDecodeExchange::collect_add_f32: invalid count");
     }

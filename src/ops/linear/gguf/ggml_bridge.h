@@ -230,8 +230,9 @@ void moe_keep_experts(const std::int32_t* ids, int pairs, const std::int32_t* he
 // The same with each kept id less `begin`: ids into tables of the device's experts alone.
 void moe_local_experts(const std::int32_t* ids, int pairs, int begin, int end, std::int32_t* out,
                        cudaStream_t stream);
-// Fused local-expert filter + fast vector-only route sort (pairs <= 64, experts = end - begin <= 512):
-// computes bounds, sorted, active, active_count in one 128-thread block without matrix tile scans.
+// Fused local-expert filter + fast vector-only route sort (pairs <= 64, experts = end - begin <=
+// 512): computes bounds, sorted, active, active_count in one 128-thread block without matrix tile
+// scans.
 MoeRouting moe_local_sort_vector(const std::int32_t* ids, int pairs, int begin, int end,
                                  void* workspace, cudaStream_t stream);
 void moe_weighted_rows(const float* rows, const std::int32_t* ids, const float* weights, int tokens,
@@ -247,10 +248,10 @@ void add_fixed_parts(unsigned long long* sums, const unsigned long long* const* 
                      std::int64_t n, cudaStream_t stream);
 void add_fixed_parts_to_f32(float* y, const unsigned long long* const* parts, int count,
                             std::int64_t n, cudaStream_t stream);
-void add_bf16_parts_to_f32(float* y, const __nv_bfloat16* const* parts, int count,
-                           std::int64_t n, cudaStream_t stream);
-void add_f32_parts_to_f32(float* y, const float* const* parts, int count,
-                          std::int64_t n, cudaStream_t stream);
+void add_bf16_parts_to_f32(float* y, const __nv_bfloat16* const* parts, int count, std::int64_t n,
+                           cudaStream_t stream);
+void add_f32_parts_to_f32(float* y, const float* const* parts, int count, std::int64_t n,
+                          cudaStream_t stream);
 
 // One projection of every expert: expert e's `rows` rows of `k` values start at experts[e].
 struct MoeTable {

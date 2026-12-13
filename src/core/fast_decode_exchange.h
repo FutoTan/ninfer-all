@@ -36,6 +36,7 @@ public:
     FastDecodeExchange& operator=(const FastDecodeExchange&) = delete;
 
     [[nodiscard]] std::size_t ranks() const noexcept { return ranks_; }
+
     [[nodiscard]] void* peer_down_buffer(std::size_t rank) const;
 
     // Fork peer streams from root_stream once at pass start, and join them once at pass end.
@@ -74,9 +75,9 @@ private:
     std::size_t up_buf_offset_   = 0;
     std::size_t up_stride_       = 0;
     std::array<int, kMaxRanks> devices_{};
-    void* host_mem_              = nullptr;
+    void* host_mem_ = nullptr;
     std::array<void*, kMaxRanks> dev_mem_{};
-    cudaEvent_t fork_event_      = nullptr;
+    cudaEvent_t fork_event_ = nullptr;
     std::array<cudaEvent_t, kMaxRanks> join_events_{};
 
     // Per-rank device-side monotonic 64-bit epoch counters:

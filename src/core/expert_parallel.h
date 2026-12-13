@@ -61,7 +61,7 @@ public:
 
 private:
     struct DownSlot {
-        void* host = nullptr; // portable pinned host buffer shared by all peers
+        void* host         = nullptr; // portable pinned host buffer shared by all peers
         std::size_t pieces = 1;
         std::array<cudaEvent_t, kLinkPipelineDepth> filled{};
     };
@@ -75,7 +75,7 @@ private:
         DeviceBuffer received;               // on rank 0
     };
 
-    int root_device_ = 0;
+    int root_device_         = 0;
     std::size_t input_bytes_ = 0, part_bytes_ = 0;
     std::array<DownSlot, 2> down_slots_{};
     std::vector<Peer> peers_; // by rank; rank 0's is empty

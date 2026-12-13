@@ -436,10 +436,12 @@ void dspark_confidence(const float* h, const float* pre, int tokens, int streams
 // ring_rows(t * kWindowRowBytes), optional latent_rows(t * kLatentRowBytes)] on rank 0 and
 // scatters them into each peer's replicated ring/latents/topk buffers.
 inline constexpr std::size_t kAttnSyncMetaBytes = 96;
+
 inline constexpr std::size_t attn_sync_bytes(int tokens, bool has_latents) noexcept {
     return kAttnSyncMetaBytes + std::size_t(tokens) * kWindowRowBytes +
            (has_latents ? std::size_t(tokens) * kLatentRowBytes : 0);
 }
+
 void pack_attn_sync(const std::int32_t* pos, const std::int32_t* seq, const std::int32_t* vis,
                     int sequence_scalar, int tokens, const std::uint8_t* ring,
                     std::int64_t ring_seq_stride, int ring_mod, const std::uint8_t* latents,

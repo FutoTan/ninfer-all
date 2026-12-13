@@ -565,7 +565,7 @@ __global__ void __launch_bounds__(32)
         float sum = 0.0f;
 #pragma unroll
         for (int q = 0; q < 4; ++q) { sum += at4(c, j, q); }
-        c = c * __frcp_rn(sum) + a.hc_eps;
+        c                = c * __frcp_rn(sum) + a.hc_eps;
         const auto cols4 = [&] {
             float column = 0.0f;
 #pragma unroll
@@ -586,7 +586,7 @@ __global__ void __launch_bounds__(32)
         c         = expf(c - mx);
         float sum = 0.0f;
         for (int q = 0; q < S; ++q) { sum += at(c, j, q); }
-        c = c / sum + a.hc_eps;
+        c                  = c / sum + a.hc_eps;
         const auto columns = [&] {
             float column = 0.0f;
             for (int q = 0; q < S; ++q) { column += at(c, q, k); }
@@ -1737,7 +1737,7 @@ __global__ void guard_columns_kernel(__nv_bfloat16* __restrict__ x, int rows, fl
     }
 }
 
-constexpr int kGuardQuantThreads = 512;
+constexpr int kGuardQuantThreads  = 512;
 constexpr int kGuardQuantMaxSteps = 16; // up to 8192 rows
 
 __global__ void __launch_bounds__(kGuardQuantThreads)
@@ -1750,7 +1750,7 @@ __global__ void __launch_bounds__(kGuardQuantThreads)
     float largest   = 0.0f;
     const int steps = (rows + kGuardQuantThreads - 1) / kGuardQuantThreads;
     for (int s = 0; s < steps; ++s) {
-        const int r = s * kGuardQuantThreads + threadIdx.x;
+        const int r   = s * kGuardQuantThreads + threadIdx.x;
         const float v = r < rows ? __bfloat162float(column[r]) : 0.0f;
         vals[s]       = v;
         if (r < rows) { largest = fmaxf(largest, fabsf(warp_sum(v))); }
@@ -1771,8 +1771,8 @@ __global__ void __launch_bounds__(kGuardQuantThreads)
                                       const float* __restrict__ in_scale,
                                       float* __restrict__ out_scale, std::int8_t* __restrict__ qs,
                                       half2* __restrict__ ds) {
-    const int t    = blockIdx.x;
-    const int rows = groups * group_rows;
+    const int t         = blockIdx.x;
+    const int rows      = groups * group_rows;
     const float* col_in = in + std::int64_t(t) * rows;
     float vals[kGuardQuantMaxSteps];
     float largest   = 0.0f;
@@ -2002,8 +2002,9 @@ __global__ void pack_attn_sync_kernel(const std::int32_t* __restrict__ pos,
     for (int t = 0; t < tokens; ++t) {
         const int p = pos[t];
         const int s = seq != nullptr ? seq[t] : seq_scalar;
-        const auto* src = reinterpret_cast<const uint4*>(
-            ring + std::int64_t(s) * ring_seq_stride + std::int64_t(p % ring_mod) * kWindowRowBytes);
+        const auto* src =
+            reinterpret_cast<const uint4*>(ring + std::int64_t(s) * ring_seq_stride +
+                                           std::int64_t(p % ring_mod) * kWindowRowBytes);
         auto* dst = reinterpret_cast<uint4*>(out_buf + kAttnSyncMetaBytes +
                                              std::int64_t(t) * kWindowRowBytes);
         for (int q = threadIdx.x; q < kRingQuads; q += blockDim.x) { dst[q] = src[q]; }
@@ -2035,16 +2036,17 @@ __global__ void unpack_attn_sync_kernel(const std::uint8_t* __restrict__ in_buf,
         const int s     = seq_in[t];
         const auto* src = reinterpret_cast<const uint4*>(in_buf + kAttnSyncMetaBytes +
                                                          std::int64_t(t) * kWindowRowBytes);
-        auto* dst = reinterpret_cast<uint4*>(peer_ring + std::int64_t(s) * ring_seq_stride +
-                                             std::int64_t(p % ring_mod) * kWindowRowBytes);
+        auto* dst       = reinterpret_cast<uint4*>(peer_ring + std::int64_t(s) * ring_seq_stride +
+                                                   std::int64_t(p % ring_mod) * kWindowRowBytes);
         for (int q = threadIdx.x; q < kRingQuads; q += blockDim.x) { dst[q] = src[q]; }
         if (peer_latents != nullptr && (p + 1) % ratio == 0) {
             const int j      = (p + 1) / ratio - 1;
             const auto* lsrc = reinterpret_cast<const uint4*>(
                 in_buf + kAttnSyncMetaBytes + std::int64_t(tokens) * kWindowRowBytes +
                 std::int64_t(t) * kLatentRowBytes);
-            auto* ldst = reinterpret_cast<uint4*>(peer_latents + std::int64_t(s) * latent_seq_stride +
-                                                  std::int64_t(j) * kLatentRowBytes);
+            auto* ldst =
+                reinterpret_cast<uint4*>(peer_latents + std::int64_t(s) * latent_seq_stride +
+                                         std::int64_t(j) * kLatentRowBytes);
             for (int q = threadIdx.x; q < kLatentQuads; q += blockDim.x) { ldst[q] = lsrc[q]; }
         }
     }
@@ -2167,8 +2169,7 @@ void hc_pre_norm(const float* h, const float* mix, const float* w, int tokens, i
             "deepseek_v41 hc_pre_norm: guard_scale/out_q8 requires hidden % 32 == 0");
     }
     if (guard_scale != nullptr && out == nullptr && out_q8 == nullptr) {
-        throw std::invalid_argument(
-            "deepseek_v41 hc_pre_norm: guard_scale requires out or out_q8");
+        throw std::invalid_argument("deepseek_v41 hc_pre_norm: guard_scale requires out or out_q8");
     }
     if (tokens <= 0) { return; }
     auto* qs = static_cast<std::int8_t*>(out_q8);
@@ -2419,9 +2420,9 @@ void clamped_swiglu_vector(const float* x, std::int64_t x_stride, int rows, int 
         throw std::invalid_argument("deepseek_v41 clamped_swiglu_vector: width % 32 != 0");
     }
     if (rows <= 0 || width <= 0) { return; }
-    auto* qs  = static_cast<std::int8_t*>(out_q8);
-    auto* ds  = reinterpret_cast<half2*>(static_cast<std::uint8_t*>(out_q8) +
-                                         ops::gguf::vector_activation_scales_offset(width, rows));
+    auto* qs = static_cast<std::int8_t*>(out_q8);
+    auto* ds = reinterpret_cast<half2*>(static_cast<std::uint8_t*>(out_q8) +
+                                        ops::gguf::vector_activation_scales_offset(width, rows));
     clamped_swiglu_vector_kernel<<<dim3(blocks_for(width, 256), rows), 256, 0, stream>>>(
         x, x_stride, width, limit, scale, std::max(per_token, 1), qs, ds);
     check_launch("clamped_swiglu_vector");
@@ -2571,10 +2572,9 @@ void pack_attn_sync(const std::int32_t* pos, const std::int32_t* seq, const std:
     if (tokens <= 0 || tokens > 8) {
         throw std::invalid_argument("deepseek_v41 pack_attn_sync: tokens must be 1..8");
     }
-    pack_attn_sync_kernel<<<1, 256, 0, stream>>>(pos, seq, vis, sequence_scalar, tokens, ring,
-                                                 ring_seq_stride, ring_mod, latents,
-                                                 latent_seq_stride, ratio,
-                                                 static_cast<std::uint8_t*>(out_buf));
+    pack_attn_sync_kernel<<<1, 256, 0, stream>>>(
+        pos, seq, vis, sequence_scalar, tokens, ring, ring_seq_stride, ring_mod, latents,
+        latent_seq_stride, ratio, static_cast<std::uint8_t*>(out_buf));
     check_launch("pack_attn_sync");
 }
 

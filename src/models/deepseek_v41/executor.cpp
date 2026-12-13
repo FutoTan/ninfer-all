@@ -383,14 +383,15 @@ struct Executor::Impl {
     EpPrefillDtype ep_prefill_dtype = EpPrefillDtype::Fixed;
     std::unique_ptr<FastDecodeExchange> fast_exchange;
     std::unique_ptr<FastDecodeExchange> attn_exchange;
-    bool fast_ep_enabled = false;
-    bool attn_tp_enabled = false;
-    bool attn_tp_ready      = false;
-    bool fast_decode_active = false;
+    bool fast_ep_enabled         = false;
+    bool attn_tp_enabled         = false;
+    bool attn_tp_ready           = false;
+    bool fast_decode_active      = false;
     std::uint32_t fast_peer_mask = 0;
     std::uint32_t all_peer_mask  = 0;
     int attn_tp_heads            = 0;
     int attn_tp_groups           = 0;
+
     struct AttnTpLayer {
         DeviceBuffer buf;
         Weight query_b, output_a, output_b;
@@ -400,6 +401,7 @@ struct Executor::Impl {
         DeviceBuffer latents;
         std::size_t latents_row_bytes = 0;
     };
+
     struct AttnTpRank {
         DeviceBuffer freq_window, freq_compressed;
         DeviceBuffer group_routes;
@@ -407,6 +409,7 @@ struct Executor::Impl {
         DeviceBuffer topk;
         std::vector<AttnTpLayer> layers;
     };
+
     std::vector<AttnTpRank> attn_tp;
     // The head divided over the ranks for calls of up to kMaxVectorColumns logit columns; every
     // rank holds a range of its rows in proportion to its copy bandwidth.
@@ -599,7 +602,7 @@ struct Executor::Impl {
             !split_by_room && !options.expert_cache_bytes) {
             std::size_t free_b = 0, total_b = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
-            std::uint64_t r0_experts = 0;
+            std::uint64_t r0_experts  = 0;
             const auto [r0_lo, r0_hi] = expert_ranges[0];
             for (const auto& bank : model.expert_banks()) {
                 for (std::uint32_t e = r0_lo; e < r0_hi; ++e) {
@@ -617,7 +620,7 @@ struct Executor::Impl {
                 }
             }
             const std::uint64_t reserve = std::uint64_t(12) << 30;
-            rank0_fits_static = (r0_experts + kv_est + reserve < free_b);
+            rank0_fits_static           = (r0_experts + kv_est + reserve < free_b);
         }
         growing = !model.expert_banks().empty() && rank0_has_experts && !rank0_fits_static &&
                   !options.expert_cache_bytes && vmm::granularity(device_id) != 0;
@@ -727,7 +730,7 @@ struct Executor::Impl {
         for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
             const LayerWeights& lw = w.layers[i];
             LayerPlan p = plan_block(lw, int(config.compress_ratios[i]), experts, top_k);
-            p.layer_index      = int(i);
+            p.layer_index          = int(i);
             p.kv_source        = config.kv_source[i];
             p.index_source     = config.index_source[i];
             p.candidate_source = config.candidate_source == int(i);
@@ -1591,7 +1594,8 @@ struct Executor::Impl {
             std::size_t free = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free, &total));
             if (bank + metadata + cache + unbacked() + launch_reserve() > free) {
-                throw InsufficientMemory("DeepSeek-V4.1: expert delivery needs " +
+                throw InsufficientMemory(
+                    "DeepSeek-V4.1: expert delivery needs " +
                     std::to_string((bank + metadata + cache) >> 20) + " MiB beside " +
                     std::to_string(unbacked() >> 20) + " MiB for the growing caches and " +
                     std::to_string(launch_reserve() >> 20) +
@@ -1600,7 +1604,8 @@ struct Executor::Impl {
             std::vector<CpuExpertLayer> cpu_layers;
             bool computes = false;
             for (const auto& b : model.expert_banks()) {
-                cpu_layers.push_back({b.gate_up_type, b.down_type, std::int64_t(b.gate_up_row_bytes),
+                cpu_layers.push_back({b.gate_up_type, b.down_type,
+                                      std::int64_t(b.gate_up_row_bytes),
                                       std::int64_t(b.down_row_bytes)});
                 computes = computes || CpuExperts::computes(cpu_layers.back(), hidden, width);
             }
@@ -1609,8 +1614,9 @@ struct Executor::Impl {
                 (options.expert_dma_share ? dma_share < 1
                                           : model.expert_residency() == ExpertResidency::Host);
             if (computes && cpu_share) {
-                cpu_experts = std::make_unique<CpuExperts>(std::move(cpu_layers), hidden, width,
-                    int(config.top_k_experts), config.swiglu_limit);
+                cpu_experts =
+                    std::make_unique<CpuExperts>(std::move(cpu_layers), hidden, width,
+                                                 int(config.top_k_experts), config.swiglu_limit);
                 transport.cpu.products      = cpu_experts.get();
                 transport.cpu.input_bytes   = cpu_experts->input_bytes();
                 transport.cpu.product_bytes = cpu_experts->product_bytes();
@@ -1790,15 +1796,17 @@ struct Executor::Impl {
         const int t = max_moe_tokens();
         const std::size_t input =
             std::max(expert_input(t).bytes, expert_input(gguf::kMaxVectorColumns).bytes);
-        const std::size_t prefill_elem =
-            ep_prefill_dtype == EpPrefillDtype::Bf16 ? 2 :
-            ep_prefill_dtype == EpPrefillDtype::Fp32 ? 4 : 8;
-        const std::size_t part = std::max(
-            std::size_t(std::max<int>(gguf::kMaxVectorColumns, int(options.sequences))) * hidden * 8,
-            std::size_t(t) * hidden * prefill_elem);
+        const std::size_t prefill_elem = ep_prefill_dtype == EpPrefillDtype::Bf16   ? 2
+                                         : ep_prefill_dtype == EpPrefillDtype::Fp32 ? 4
+                                                                                    : 8;
+        const std::size_t part =
+            std::max(std::size_t(std::max<int>(gguf::kMaxVectorColumns, int(options.sequences))) *
+                         hidden * 8,
+                     std::size_t(t) * hidden * prefill_elem);
         expert_pack            = DeviceBuffer(input);
         expert_exchange        = std::make_unique<ExpertParallelExchange>(device, input, part);
-        if (fast_ep_enabled && device.size() >= 2 && device.size() <= FastDecodeExchange::kMaxRanks) {
+        if (fast_ep_enabled && device.size() >= 2 &&
+            device.size() <= FastDecodeExchange::kMaxRanks) {
             fast_exchange = std::make_unique<FastDecodeExchange>(
                 device, round_up(expert_input(gguf::kMaxVectorColumns).bytes, kAlign),
                 std::size_t(gguf::kMaxVectorColumns) * std::size_t(hidden));
@@ -1830,29 +1838,31 @@ struct Executor::Impl {
         const int ob_k_sub = g_sub * output_rank;
         if (h_sub % 16 != 0 || layers.empty()) { return; }
         for (const LayerPlan& p : layers) {
-            if (p.stq || p.query_b.input_columns != nullptr || p.output_a.input_columns != nullptr ||
-                p.output_b.input_columns != nullptr) {
+            if (p.stq || p.query_b.input_columns != nullptr ||
+                p.output_a.input_columns != nullptr || p.output_b.input_columns != nullptr) {
                 return;
             }
             const auto ob_blk = gguf_block_shape(p.output_b.qtype);
             if (ob_k_sub % ob_blk.elements != 0) { return; }
         }
 
-        // Check peer VRAM headroom before allocating Attention TP buffers (weights + rings + latents).
+        // Check peer VRAM headroom before allocating Attention TP buffers (weights + rings +
+        // latents).
         std::size_t peer_kv_bytes = layers.size() * std::size_t(options.sequences) * kRingBytes;
         for (const LayerPlan& p : layers) {
             if (p.kv_source) {
-                peer_kv_bytes += std::size_t(options.sequences) * std::size_t(p.rows) *
-                                 kernels::kLatentRowBytes;
+                peer_kv_bytes +=
+                    std::size_t(options.sequences) * std::size_t(p.rows) * kernels::kLatentRowBytes;
             }
         }
         std::size_t peer_w_bytes = 0;
         for (const LayerPlan& p : layers) {
-            const auto ob_blk        = gguf_block_shape(p.output_b.qtype);
-            const std::size_t qb_b   = std::size_t(h_sub) * kLatent * std::size_t(row_bytes(p.query_b));
-            const std::size_t oa_b   = std::size_t(ob_k_sub) * std::size_t(row_bytes(p.output_a));
-            const std::size_t ob_rb  = std::size_t(ob_k_sub / ob_blk.elements) * ob_blk.bytes;
-            const std::size_t ob_b   = std::size_t(hidden) * ob_rb;
+            const auto ob_blk = gguf_block_shape(p.output_b.qtype);
+            const std::size_t qb_b =
+                std::size_t(h_sub) * kLatent * std::size_t(row_bytes(p.query_b));
+            const std::size_t oa_b  = std::size_t(ob_k_sub) * std::size_t(row_bytes(p.output_a));
+            const std::size_t ob_rb = std::size_t(ob_k_sub / ob_blk.elements) * ob_blk.bytes;
+            const std::size_t ob_b  = std::size_t(hidden) * ob_rb;
             peer_w_bytes += round_up(qb_b, kAlign) + round_up(oa_b, kAlign) +
                             round_up(ob_b, kAlign) + round_up(std::size_t(h_sub) * 4, kAlign);
         }
@@ -1903,14 +1913,16 @@ struct Executor::Impl {
         std::vector<float> h_fw(freq_window.bytes / 4), h_fc(freq_compressed.bytes / 4);
         {
             RankBinding bind(device, 0);
-            CUDA_CHECK(cudaMemcpy(h_fw.data(), freq_window.p, freq_window.bytes, cudaMemcpyDeviceToHost));
-            CUDA_CHECK(cudaMemcpy(h_fc.data(), freq_compressed.p, freq_compressed.bytes, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(
+                cudaMemcpy(h_fw.data(), freq_window.p, freq_window.bytes, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(h_fc.data(), freq_compressed.p, freq_compressed.bytes,
+                                  cudaMemcpyDeviceToHost));
         }
 
         attn_tp.resize(R);
         for (std::size_t r = 0; r < R; ++r) {
             RankBinding bind(device, r);
-            AttnTpRank& rk = attn_tp[r];
+            AttnTpRank& rk     = attn_tp[r];
             rk.group_routes_at = g_at;
             rk.group_routes    = DeviceBuffer(g_words.size() * sizeof(std::int32_t));
             rk.group_routes.copy_from_host(g_words.data(), g_words.size() * sizeof(std::int32_t));
@@ -1929,11 +1941,11 @@ struct Executor::Impl {
         std::vector<std::byte> h_qb, h_oa, h_ob, h_ob_slice;
         std::vector<float> h_sinks(static_cast<std::size_t>(heads));
         for (std::size_t l = 0; l < layers.size(); ++l) {
-            const LayerPlan& p      = layers[l];
-            const std::size_t qb_rb = std::size_t(row_bytes(p.query_b));
-            const std::size_t oa_rb = std::size_t(row_bytes(p.output_a));
-            const std::size_t ob_rb = std::size_t(row_bytes(p.output_b));
-            const auto ob_blk       = gguf_block_shape(p.output_b.qtype);
+            const LayerPlan& p          = layers[l];
+            const std::size_t qb_rb     = std::size_t(row_bytes(p.query_b));
+            const std::size_t oa_rb     = std::size_t(row_bytes(p.output_a));
+            const std::size_t ob_rb     = std::size_t(row_bytes(p.output_b));
+            const auto ob_blk           = gguf_block_shape(p.output_b.qtype);
             const std::size_t sub_ob_rb = std::size_t(ob_k_sub / ob_blk.elements) * ob_blk.bytes;
             const std::size_t qb_sub_b  = std::size_t(h_sub) * kLatent * qb_rb;
             const std::size_t oa_sub_b  = std::size_t(ob_k_sub) * oa_rb;
@@ -1946,9 +1958,12 @@ struct Executor::Impl {
             h_ob_slice.resize(ob_sub_b);
             {
                 RankBinding bind(device, 0);
-                CUDA_CHECK(cudaMemcpy(h_qb.data(), p.query_b.qdata, h_qb.size(), cudaMemcpyDeviceToHost));
-                CUDA_CHECK(cudaMemcpy(h_oa.data(), p.output_a.qdata, h_oa.size(), cudaMemcpyDeviceToHost));
-                CUDA_CHECK(cudaMemcpy(h_ob.data(), p.output_b.qdata, h_ob.size(), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(
+                    cudaMemcpy(h_qb.data(), p.query_b.qdata, h_qb.size(), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(
+                    cudaMemcpy(h_oa.data(), p.output_a.qdata, h_oa.size(), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(
+                    cudaMemcpy(h_ob.data(), p.output_b.qdata, h_ob.size(), cudaMemcpyDeviceToHost));
                 CUDA_CHECK(cudaMemcpy(h_sinks.data(), p.sinks, std::size_t(heads) * sizeof(float),
                                       cudaMemcpyDeviceToHost));
             }
@@ -1964,21 +1979,21 @@ struct Executor::Impl {
                 if (r == 0) {
                     ly.buf = DeviceBuffer(round_up(ob_sub_b, kAlign));
                     ly.buf.copy_from_host(h_ob_slice.data(), ob_sub_b);
-                    ly.query_b   = p.query_b;
-                    ly.query_b.n = h_sub * kLatent;
-                    ly.output_a  = p.output_a;
-                    ly.output_a.n = ob_k_sub;
-                    ly.output_b  = p.output_b;
-                    ly.output_b.k = ob_k_sub;
+                    ly.query_b        = p.query_b;
+                    ly.query_b.n      = h_sub * kLatent;
+                    ly.output_a       = p.output_a;
+                    ly.output_a.n     = ob_k_sub;
+                    ly.output_b       = p.output_b;
+                    ly.output_b.k     = ob_k_sub;
                     ly.output_b.qdata = ly.buf.p;
-                    ly.sinks     = p.sinks;
+                    ly.sinks          = p.sinks;
                 } else {
                     const std::size_t off_oa = round_up(qb_sub_b, kAlign);
                     const std::size_t off_ob = off_oa + round_up(oa_sub_b, kAlign);
                     const std::size_t off_sk = off_ob + round_up(ob_sub_b, kAlign);
                     const std::size_t tot    = off_sk + round_up(sk_sub_b, kAlign);
-                    ly.buf = DeviceBuffer(tot);
-                    auto* base = static_cast<std::byte*>(ly.buf.p);
+                    ly.buf                   = DeviceBuffer(tot);
+                    auto* base               = static_cast<std::byte*>(ly.buf.p);
                     CUDA_CHECK(cudaMemcpy(base, h_qb.data() + r * qb_sub_b, qb_sub_b,
                                           cudaMemcpyHostToDevice));
                     CUDA_CHECK(cudaMemcpy(base + off_oa, h_oa.data() + r * oa_sub_b, oa_sub_b,
@@ -2001,10 +2016,9 @@ struct Executor::Impl {
                     ly.ring = DeviceBuffer(std::size_t(options.sequences) * kRingBytes);
                     ly.ring.fill(0);
                     if (p.kv_source) {
-                        ly.latents_row_bytes =
-                            std::size_t(p.rows) * kernels::kLatentRowBytes;
-                        ly.latents = DeviceBuffer(std::size_t(options.sequences) *
-                                                  ly.latents_row_bytes);
+                        ly.latents_row_bytes = std::size_t(p.rows) * kernels::kLatentRowBytes;
+                        ly.latents =
+                            DeviceBuffer(std::size_t(options.sequences) * ly.latents_row_bytes);
                         ly.latents.fill(0);
                     }
                 }
@@ -2022,7 +2036,7 @@ struct Executor::Impl {
 
     [[nodiscard]] gguf::MoeRouting attn_tp_group_routing(std::size_t r, int t) const {
         const AttnTpRank& rk = attn_tp[r];
-        const auto* base = static_cast<const std::int32_t*>(rk.group_routes.p) +
+        const auto* base     = static_cast<const std::int32_t*>(rk.group_routes.p) +
                            rk.group_routes_at.at(std::size_t(t));
         gguf::MoeRouting routing;
         routing.bounds       = base;
@@ -2034,14 +2048,15 @@ struct Executor::Impl {
 
     void sync_peer_ring(int layer_idx, std::uint32_t seq) {
         if (!attn_tp_ready || layer_idx < 0) { return; }
-        const int dev0   = device.rank(0).device;
-        const auto* src  = static_cast<const std::uint8_t*>(layers[std::size_t(layer_idx)].ring.p) +
-                           std::size_t(seq) * kRingBytes;
+        const int dev0  = device.rank(0).device;
+        const auto* src = static_cast<const std::uint8_t*>(layers[std::size_t(layer_idx)].ring.p) +
+                          std::size_t(seq) * kRingBytes;
         for (std::size_t r = 1; r < device.size(); ++r) {
-            auto* dst = static_cast<std::uint8_t*>(
-                            attn_tp[r].layers[std::size_t(layer_idx)].ring.p) +
-                        std::size_t(seq) * kRingBytes;
-            CUDA_CHECK(cudaMemcpyPeerAsync(dst, device.rank(r).device, src, dev0, kRingBytes, stream));
+            auto* dst =
+                static_cast<std::uint8_t*>(attn_tp[r].layers[std::size_t(layer_idx)].ring.p) +
+                std::size_t(seq) * kRingBytes;
+            CUDA_CHECK(
+                cudaMemcpyPeerAsync(dst, device.rank(r).device, src, dev0, kRingBytes, stream));
         }
     }
 
@@ -2057,12 +2072,12 @@ struct Executor::Impl {
         if (!p.kv_source) { return; }
         const int dev0          = device.rank(0).device;
         const std::size_t bytes = (j_end - j_begin) * kernels::kLatentRowBytes;
-        const auto* src = static_cast<const std::uint8_t*>(p.latents.p) +
+        const auto* src         = static_cast<const std::uint8_t*>(p.latents.p) +
                           std::size_t(seq) * p.latents.row_bytes +
                           j_begin * kernels::kLatentRowBytes;
         for (std::size_t r = 1; r < device.size(); ++r) {
             const AttnTpLayer& ly = attn_tp[r].layers[std::size_t(layer_idx)];
-            auto* dst = static_cast<std::uint8_t*>(ly.latents.p) +
+            auto* dst             = static_cast<std::uint8_t*>(ly.latents.p) +
                         std::size_t(seq) * ly.latents_row_bytes +
                         j_begin * kernels::kLatentRowBytes;
             CUDA_CHECK(cudaMemcpyPeerAsync(dst, device.rank(r).device, src, dev0, bytes, stream));
@@ -2630,11 +2645,12 @@ struct Executor::Impl {
         project(x, std::span<const Weight>(&w, 1), out, stride, row);
     }
     // The same on another rank's workspace and stream: FP32 columns of w.n rows from `out`.
-    void project_on(Tensor& x, const Weight& w, float* out, WorkspaceArena& space,
-                    cudaStream_t on) const {
-        const int t    = x.ne[1];
-        float* scale   = nullptr;
-        const void* xq = nullptr;
+    void project_on(Tensor& x, const Weight& w, float* out, WorkspaceArena& space, cudaStream_t on,
+                    int stride = 0, int row = 0) const {
+        const int t        = x.ne[1];
+        const int f32_rows = stride > 0 ? stride : w.n;
+        float* scale       = nullptr;
+        const void* xq     = nullptr;
         if (f16_sums(w, t)) {
             scale = static_cast<float*>(space.alloc_bytes(std::size_t(t) * 4).data);
             if (can_fuse_guard_q8(std::span<const Weight>(&w, 1), x.ne[0], t)) {
@@ -2649,10 +2665,12 @@ struct Executor::Impl {
         ops::detail::GgufProduct product;
         product.weight   = &w;
         product.f32      = out;
-        product.f32_rows = w.n;
+        product.f32_rows = f32_rows;
+        product.row      = row;
         ops::detail::gguf_project(x, {&product, 1}, space, on, xq);
-        if (scale != nullptr) { kernels::unscale_columns(out, w.n, w.n, t, scale, on); }
+        if (scale != nullptr) { kernels::unscale_columns(out + row, f32_rows, w.n, t, scale, on); }
     }
+
     void project_bf16_on(Tensor& x, const Weight& w, Tensor& out, WorkspaceArena& space,
                          cudaStream_t on) const {
         const int t    = x.ne[1];
@@ -2968,15 +2986,15 @@ struct Executor::Impl {
                            const std::int32_t* seq, const std::int32_t* vis, int sequence_scalar,
                            int window_size, int t, float* y_out, WorkspaceArena& space,
                            cudaStream_t on, const std::int32_t* rank0_topk = nullptr) {
-        auto inner           = space.scope();
-        const AttnTpRank& rk = attn_tp[r];
+        auto inner            = space.scope();
+        const AttnTpRank& rk  = attn_tp[r];
         const AttnTpLayer& ly = rk.layers[std::size_t(p.layer_index)];
-        const int h_sub      = attn_tp_heads;
-        const int g_sub      = attn_tp_groups;
-        const float* freq    = r == 0 ? p.freq
-                                      : static_cast<const float*>(p.ratio > 0 ? rk.freq_compressed.p
-                                                                              : rk.freq_window.p);
-        Tensor q = space.alloc(DType::BF16, {h_sub * kLatent, t});
+        const int h_sub       = attn_tp_heads;
+        const int g_sub       = attn_tp_groups;
+        const float* freq     = r == 0 ? p.freq
+                                       : static_cast<const float*>(p.ratio > 0 ? rk.freq_compressed.p
+                                                                               : rk.freq_window.p);
+        Tensor q              = space.alloc(DType::BF16, {h_sub * kLatent, t});
         project_bf16_on(qr, ly.query_b, q, space, on);
         kernels::rotate_heads(static_cast<const __nv_bfloat16*>(q.data), t, h_sub, kLatent, pos,
                               freq, false, static_cast<__nv_bfloat16*>(q.data), on);
@@ -3015,7 +3033,9 @@ struct Executor::Impl {
             auto part_scope = space.scope();
             if (a.splits > 1) {
                 a.partial = static_cast<float*>(
-                    space.alloc_bytes(kernels::sparse_attention_workspace_floats(t, h_sub, a.splits) * 4)
+                    space
+                        .alloc_bytes(
+                            kernels::sparse_attention_workspace_floats(t, h_sub, a.splits) * 4)
                         .data);
             }
             a.out = static_cast<__nv_bfloat16*>(o.data);
@@ -3026,7 +3046,8 @@ struct Executor::Impl {
                                   freq, true, grouped, on);
         const int latent_rows = g_sub * output_rank;
         const int group_k     = (h_sub / g_sub) * kLatent;
-        auto* latent = static_cast<float*>(space.alloc_bytes(std::size_t(t) * latent_rows * 4).data);
+        auto* latent =
+            static_cast<float*>(space.alloc_bytes(std::size_t(t) * latent_rows * 4).data);
         const int pairs = t * g_sub;
         const auto type = ops::detail::gguf_type(ly.output_a.qtype);
         float* scale    = nullptr;
@@ -3061,6 +3082,77 @@ struct Executor::Impl {
         }
     }
 
+    void attention_tp_prefill_part(std::size_t r, const LayerPlan& p, Tensor qr,
+                                   const std::int32_t* pos, const std::uint8_t* stage_ring_ptr,
+                                   const std::int32_t* topk_ptr, int sequence_scalar,
+                                   int window_size, int window_floor, int t, float* y_out,
+                                   WorkspaceArena& space, cudaStream_t on) {
+        auto inner            = space.scope();
+        const AttnTpRank& rk  = attn_tp[r];
+        const AttnTpLayer& ly = rk.layers[std::size_t(p.layer_index)];
+        const int h_sub       = attn_tp_heads;
+        const int g_sub       = attn_tp_groups;
+        const float* freq     = r == 0 ? p.freq
+                                       : static_cast<const float*>(p.ratio > 0 ? rk.freq_compressed.p
+                                                                               : rk.freq_window.p);
+        Tensor q              = space.alloc(DType::BF16, {h_sub * kLatent, t});
+        project_bf16_on(qr, ly.query_b, q, space, on);
+        kernels::rotate_heads(static_cast<const __nv_bfloat16*>(q.data), t, h_sub, kLatent, pos,
+                              freq, false, static_cast<__nv_bfloat16*>(q.data), on);
+        Tensor o = space.alloc(DType::BF16, {h_sub * kLatent, t});
+        kernels::AttentionArgs a;
+        if (p.ratio > 0) {
+            if (r == 0) {
+                const LayerPlan& src    = layers[std::size_t(p.kv_from)];
+                a.compressed            = static_cast<const std::uint8_t*>(src.latents.p);
+                a.compressed_seq_stride = std::int64_t(src.latents.row_bytes);
+            } else {
+                const AttnTpLayer& src  = rk.layers[std::size_t(p.kv_from)];
+                a.compressed            = static_cast<const std::uint8_t*>(src.latents.p);
+                a.compressed_seq_stride = std::int64_t(src.latents_row_bytes);
+            }
+            a.topk = topk_ptr;
+            a.k    = index_topk;
+        }
+        a.q                 = static_cast<const __nv_bfloat16*>(q.data);
+        a.tokens            = t;
+        a.heads             = h_sub;
+        a.positions         = pos;
+        a.sequences         = nullptr;
+        a.sequence          = sequence_scalar;
+        a.window            = stage_ring_ptr;
+        a.window_seq_stride = 0;
+        a.ring              = prefill_ring;
+        a.window_size       = window_size;
+        a.window_floor      = window_floor;
+        a.sinks             = ly.sinks;
+        a.scale             = 1.0f / std::sqrt(float(kLatent));
+        a.splits            = 1;
+        a.out               = static_cast<__nv_bfloat16*>(o.data);
+        kernels::sparse_attention(a, on);
+
+        auto* grouped = static_cast<__nv_bfloat16*>(q.data);
+        kernels::attention_output(static_cast<const __nv_bfloat16*>(o.data), t, h_sub, g_sub, pos,
+                                  freq, false, grouped, on);
+        const int latent_rows = g_sub * output_rank;
+        const int group_k     = (h_sub / g_sub) * kLatent;
+        auto* latent =
+            static_cast<float*>(space.alloc_bytes(std::size_t(t) * latent_rows * 4).data);
+        const std::int64_t oa_rb = row_bytes(ly.output_a);
+        for (int g = 0; g < g_sub; ++g) {
+            Weight part = ly.output_a;
+            part.qdata  = static_cast<const std::byte*>(ly.output_a.qdata) +
+                         std::int64_t(g) * output_rank * oa_rb;
+            part.n = output_rank;
+            Tensor xg(grouped + std::int64_t(g) * t * group_k, DType::BF16, {group_k, t});
+            project_on(xg, part, latent, space, on, latent_rows, g * output_rank);
+        }
+        Tensor latent16 = space.alloc(DType::BF16, {latent_rows, t});
+        kernels::f32_to_bf16(latent, static_cast<__nv_bfloat16*>(latent16.data),
+                             std::int64_t(t) * latent_rows, on);
+        project_on(latent16, ly.output_b, y_out, space, on);
+    }
+
     // The attention of a pass, or of a shared prompt pass's prompt chunks (`parts`, each a chunk of
     // its own sequence, their t rows in order from the first part's row): the norms, products and
     // output over every row, and each part's window latents, compressed rows, index selection and
@@ -3084,11 +3176,11 @@ struct Executor::Impl {
         if (!p.stq) {
             for (const Weight& w : p.query_kv) { qkv_guard = qkv_guard || f16_sums(w, t); }
         }
-        const bool fuse_attn_q8 = !p.stq && lora == nullptr && !qkv_guard &&
-                                  can_fuse_guard_q8(p.query_kv, hidden, t);
-        void* xq_attn =
-            fuse_attn_q8 ? workspace->alloc_bytes(gguf::vector_activation_bytes(hidden, t)).data
-                         : nullptr;
+        const bool fuse_attn_q8 =
+            !p.stq && lora == nullptr && !qkv_guard && can_fuse_guard_q8(p.query_kv, hidden, t);
+        void* xq_attn = fuse_attn_q8
+                            ? workspace->alloc_bytes(gguf::vector_activation_bytes(hidden, t)).data
+                            : nullptr;
         kernels::hc_pre_norm(h, pre, p.attention_norm, t, streams, hidden, eps,
                              fuse_attn_q8 ? nullptr : static_cast<__nv_bfloat16*>(x.data), x32,
                              stream, nullptr, xq_attn);
@@ -3159,13 +3251,13 @@ struct Executor::Impl {
             const std::size_t out_floats = std::size_t(t) * std::size_t(hidden);
             for (std::size_t r = 1; r < device.size(); ++r) {
                 RankBinding bind(device, r);
-                ExpertPeer& peer      = expert_peers[r];
-                auto peer_scope       = peer.workspace->scope();
-                auto* down            = static_cast<std::byte*>(
-                    attn_exchange->recv_down(r, total_down, peer.stream));
-                auto* meta_ptr        = down + meta_off;
-                AttnTpRank& rk        = attn_tp[r];
-                AttnTpLayer& ly       = rk.layers[std::size_t(p.layer_index)];
+                ExpertPeer& peer = expert_peers[r];
+                auto peer_scope  = peer.workspace->scope();
+                auto* down =
+                    static_cast<std::byte*>(attn_exchange->recv_down(r, total_down, peer.stream));
+                auto* meta_ptr  = down + meta_off;
+                AttnTpRank& rk  = attn_tp[r];
+                AttnTpLayer& ly = rk.layers[std::size_t(p.layer_index)];
                 kernels::unpack_attn_sync(
                     meta_ptr, t, static_cast<std::uint8_t*>(ly.ring.p), ring_stride, kRing,
                     has_lat ? static_cast<std::uint8_t*>(ly.latents.p) : nullptr,
@@ -3191,6 +3283,124 @@ struct Executor::Impl {
             attn_exchange->collect_add_f32(y, out_floats, all_peer_mask, stream);
             kernels::hc_post(h, y, c.post, c.comb, t, streams, hidden, stream);
             return;
+        }
+        // 4-GPU Tensor-Parallel Prefill Attention for wide single-sequence prompt chunks.
+        if (chunk && !kv_only && attn_tp_ready && expert_exchange && p.layer_index >= 0 && !p.stq &&
+            lora == nullptr && parts.size() == 1 && t > gguf::kMaxVectorColumns &&
+            ep_prefill_dtype != EpPrefillDtype::Fixed) {
+            const std::size_t qr_bytes  = std::size_t(t) * std::size_t(query_rank) * 2;
+            const std::size_t pos_off   = round_up(qr_bytes, kAlign);
+            const std::size_t pos_bytes = std::size_t(t) * 4;
+            const std::size_t ring_off  = pos_off + round_up(pos_bytes, kAlign);
+            const std::size_t ring_b    = std::size_t(prefill_ring) * kernels::kWindowRowBytes;
+            const std::size_t topk_off  = ring_off + round_up(ring_b, kAlign);
+            const bool has_topk         = p.ratio > 0;
+            const std::size_t topk_bytes =
+                has_topk ? std::size_t(t) * std::size_t(index_topk) * 4 : 0;
+            const std::size_t total_down = has_topk ? topk_off + topk_bytes : ring_off + ring_b;
+            if (total_down <= expert_pack.bytes) {
+                const auto ring_stride = std::int64_t(kRingBytes);
+                auto* ring             = ring_of(p, 0);
+                auto* own              = ring + std::int64_t(lead.sequence) * ring_stride;
+                auto* stage_ring       = static_cast<std::uint8_t*>(staging.p);
+                kernels::ring_copy(own, kRing, stage_ring, prefill_ring,
+                                   std::max(0, int(lead.first) - window + 1), int(lead.first),
+                                   stream);
+                kernels::KvPostArgs kv;
+                kv.kv         = qkv + query_rank;
+                kv.kv_stride  = qkv_rows;
+                kv.tokens     = t;
+                kv.norm       = p.kv_norm;
+                kv.eps        = eps;
+                kv.positions  = pos;
+                kv.freq       = p.freq;
+                kv.cache      = stage_ring;
+                kv.seq_stride = 0;
+                kv.sequences  = nullptr;
+                kv.ring       = prefill_ring;
+                kernels::kv_post(kv, stream);
+                if (p.ratio > 0) {
+                    if (p.kv_source) {
+                        compress_block(p, x32, t, lead);
+                        sync_peer_latents(p.layer_index, lead.sequence,
+                                          std::size_t(lead.first) / std::size_t(p.ratio),
+                                          std::size_t(lead.first + std::uint32_t(t)) /
+                                              std::size_t(p.ratio));
+                    }
+                    if (p.index_source) {
+                        const LayerPlan& source = layers[std::size_t(p.kv_from)];
+                        index_block(p, source, qr32, x32, t, lead, topk, candidates);
+                    }
+                }
+                auto* pack = static_cast<std::byte*>(expert_pack.p);
+                CUDA_CHECK(
+                    cudaMemcpyAsync(pack, qr.data, qr_bytes, cudaMemcpyDeviceToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(pack + pos_off, pos, pos_bytes, cudaMemcpyDeviceToDevice,
+                                           stream));
+                CUDA_CHECK(cudaMemcpyAsync(pack + ring_off, stage_ring, ring_b,
+                                           cudaMemcpyDeviceToDevice, stream));
+                if (has_topk) {
+                    CUDA_CHECK(cudaMemcpyAsync(pack + topk_off, topk, topk_bytes,
+                                               cudaMemcpyDeviceToDevice, stream));
+                }
+                const std::size_t slot    = expert_exchange->send(pack, total_down, stream);
+                const std::size_t elem_b  = ep_prefill_dtype == EpPrefillDtype::Bf16 ? 2 : 4;
+                const std::size_t reply_b = std::size_t(t) * std::size_t(hidden) * elem_b;
+                const int win_floor       = p.decoder ? int(decoder_from[lead.sequence]) : 0;
+                const int win_size        = window + lead.extra_window;
+                for (std::size_t r = 1; r < device.size(); ++r) {
+                    RankBinding bind(device, r);
+                    ExpertPeer& peer = expert_peers[r];
+                    auto peer_scope  = peer.workspace->scope();
+                    auto* input      = static_cast<std::byte*>(
+                        expert_exchange->receive(r, total_down, slot, peer.stream));
+                    Tensor peer_qr(input, DType::BF16, {query_rank, t});
+                    const auto* peer_pos  = reinterpret_cast<const std::int32_t*>(input + pos_off);
+                    const auto* peer_ring = reinterpret_cast<const std::uint8_t*>(input + ring_off);
+                    const auto* peer_topk =
+                        has_topk ? reinterpret_cast<const std::int32_t*>(input + topk_off)
+                                 : nullptr;
+                    if (ep_prefill_dtype == EpPrefillDtype::Bf16) {
+                        auto* peer_y = static_cast<float*>(
+                            peer.workspace->alloc_bytes(std::size_t(t) * hidden * 4).data);
+                        attention_tp_prefill_part(r, p, peer_qr, peer_pos, peer_ring, peer_topk,
+                                                  int(lead.sequence), win_size, win_floor, t,
+                                                  peer_y, *peer.workspace, peer.stream);
+                        kernels::f32_to_bf16(peer_y,
+                                             static_cast<__nv_bfloat16*>(expert_exchange->part(r)),
+                                             std::int64_t(t) * hidden, peer.stream);
+                    } else {
+                        auto* peer_y = static_cast<float*>(expert_exchange->part(r));
+                        attention_tp_prefill_part(r, p, peer_qr, peer_pos, peer_ring, peer_topk,
+                                                  int(lead.sequence), win_size, win_floor, t,
+                                                  peer_y, *peer.workspace, peer.stream);
+                    }
+                    expert_exchange->reply(r, reply_b, slot, peer.stream);
+                }
+                auto* y = alloc<float>(std::size_t(t) * hidden);
+                attention_tp_prefill_part(0, p, qr, pos, stage_ring, has_topk ? topk : nullptr,
+                                          int(lead.sequence), win_size, win_floor, t, y, *workspace,
+                                          stream);
+                const auto received  = expert_exchange->collect(reply_b, slot, stream);
+                const std::int64_t n = std::int64_t(t) * hidden;
+                if (ep_prefill_dtype == EpPrefillDtype::Bf16) {
+                    std::vector<const __nv_bfloat16*> ps;
+                    for (void* ptr : received) {
+                        ps.push_back(static_cast<const __nv_bfloat16*>(ptr));
+                    }
+                    gguf::add_bf16_parts_to_f32(y, ps.data(), int(ps.size()), n, stream);
+                } else {
+                    std::vector<const float*> ps;
+                    for (void* ptr : received) { ps.push_back(static_cast<const float*>(ptr)); }
+                    gguf::add_f32_parts_to_f32(y, ps.data(), int(ps.size()), n, stream);
+                }
+                const int end = int(lead.first) + t;
+                kernels::ring_copy(stage_ring, prefill_ring, own, kRing, std::max(0, end - window),
+                                   end, stream);
+                sync_peer_ring(p.layer_index, lead.sequence);
+                kernels::hc_post(h, y, c.post, c.comb, t, streams, hidden, stream);
+                return;
+            }
         }
         // The queries of every row (the window latents below do not read them).
         Tensor q, o;
@@ -3243,9 +3453,9 @@ struct Executor::Impl {
             if (kv_only) {
                 if (p.ratio > 0 && p.kv_source) {
                     compress_block(p, rows32, n, s);
-                    sync_peer_latents(p.layer_index, s.sequence,
-                                      std::size_t(s.first) / std::size_t(p.ratio),
-                                      std::size_t(s.first + std::uint32_t(n)) / std::size_t(p.ratio));
+                    sync_peer_latents(
+                        p.layer_index, s.sequence, std::size_t(s.first) / std::size_t(p.ratio),
+                        std::size_t(s.first + std::uint32_t(n)) / std::size_t(p.ratio));
                 }
                 const int end = int(s.first) + n;
                 kernels::ring_copy(stage_ring, prefill_ring, own, kRing, std::max(0, end - window),
@@ -3260,8 +3470,7 @@ struct Executor::Impl {
                     compress_block(p, rows32, n, s);
                     if (chunk) {
                         sync_peer_latents(
-                            p.layer_index, s.sequence,
-                            std::size_t(s.first) / std::size_t(p.ratio),
+                            p.layer_index, s.sequence, std::size_t(s.first) / std::size_t(p.ratio),
                             std::size_t(s.first + std::uint32_t(n)) / std::size_t(p.ratio));
                     }
                 }
@@ -3659,12 +3868,12 @@ struct Executor::Impl {
         // Every product of x (the routed and the shared experts' gate and up rows) sees it guarded
         // for F16 sums; the clamped SwiGLU takes the factors back before its nonlinearity. `x32`
         // keeps the unguarded values for the router.
-        auto* scale            = alloc<float>(t);
-        const bool fuse_ffn_q8 = !p.stq && lora == nullptr &&
-                                 can_fuse_guard_q8(p.shared_gate_up, hidden, t);
-        void* xq_ffn =
-            fuse_ffn_q8 ? workspace->alloc_bytes(gguf::vector_activation_bytes(hidden, t)).data
-                        : nullptr;
+        auto* scale = alloc<float>(t);
+        const bool fuse_ffn_q8 =
+            !p.stq && lora == nullptr && can_fuse_guard_q8(p.shared_gate_up, hidden, t);
+        void* xq_ffn = fuse_ffn_q8
+                           ? workspace->alloc_bytes(gguf::vector_activation_bytes(hidden, t)).data
+                           : nullptr;
         kernels::hc_pre_norm(h, pre, p.ffn_norm, t, streams, hidden, eps,
                              fuse_ffn_q8 ? nullptr : static_cast<__nv_bfloat16*>(x.data), x32,
                              stream, scale, xq_ffn);
@@ -3749,14 +3958,13 @@ struct Executor::Impl {
         std::int32_t* mine   = nullptr;
         gguf::MoeRouting routing;
         if (fast_sort) {
-            routing = gguf::moe_local_sort_vector(
-                ids, pairs, int(range.first), int(range.second),
-                take(gguf::moe_routing_bytes(n, pairs)), on);
+            routing = gguf::moe_local_sort_vector(ids, pairs, int(range.first), int(range.second),
+                                                  take(gguf::moe_routing_bytes(n, pairs)), on);
         } else {
             mine = static_cast<std::int32_t*>(take(std::size_t(pairs) * 4));
             gguf::moe_local_experts(ids, pairs, int(range.first), int(range.second), mine, on);
-            routing = gguf::moe_sort_routes(mine, pairs, n,
-                                            take(gguf::moe_routing_bytes(n, pairs)), on);
+            routing =
+                gguf::moe_sort_routes(mine, pairs, n, take(gguf::moe_routing_bytes(n, pairs)), on);
         }
         std::optional<ExpertDelivery::Call> call;
         if (!resident) {
@@ -3886,8 +4094,8 @@ struct Executor::Impl {
                 if (((fast_peer_mask >> r) & 1U) == 0U) { continue; }
                 RankBinding bind(device, r);
                 ExpertPeer& peer = expert_peers[r];
-                auto* input      = static_cast<std::byte*>(
-                    fast_exchange->recv_down(r, layout.bytes, peer.stream));
+                auto* input =
+                    static_cast<std::byte*>(fast_exchange->recv_down(r, layout.bytes, peer.stream));
                 auto* fixed_part = static_cast<unsigned long long*>(expert_exchange->part(r));
                 expert_part(p, *peer.delivery, expert_ranges[r], input,
                             reinterpret_cast<const __nv_bfloat16*>(input),
@@ -3897,11 +4105,11 @@ struct Executor::Impl {
                             *peer.workspace, peer.stream);
                 fast_exchange->reply_fixed_and_f32(r, fixed_part, nullptr, out_floats, peer.stream);
             }
-            const bool rank0_active = expert_ranges[0].second > expert_ranges[0].first;
+            const bool rank0_active         = expert_ranges[0].second > expert_ranges[0].first;
             unsigned long long* local_fixed = nullptr;
             if (rank0_active) {
-                local_fixed = static_cast<unsigned long long*>(
-                    workspace->alloc_bytes(out_floats * 8).data);
+                local_fixed =
+                    static_cast<unsigned long long*>(workspace->alloc_bytes(out_floats * 8).data);
                 expert_part(p, *delivery, expert_ranges[0], xq, xb, scale, ids, weights, t,
                             local_fixed, *workspace, stream);
             }
@@ -3918,7 +4126,7 @@ struct Executor::Impl {
             return;
         }
         const std::size_t elem_b = is_vec ? 8
-                                          : (ep_prefill_dtype == EpPrefillDtype::Bf16 ? 2
+                                          : (ep_prefill_dtype == EpPrefillDtype::Bf16   ? 2
                                              : ep_prefill_dtype == EpPrefillDtype::Fp32 ? 4
                                                                                         : 8);
         const std::size_t part   = std::size_t(t) * hidden * elem_b;
@@ -3957,7 +4165,7 @@ struct Executor::Impl {
                         *workspace, stream);
         }
         shared(t <= gguf::kMaxVectorColumns ? xq : nullptr);
-        const auto received = expert_exchange->collect(reply_bytes, slot, stream);
+        const auto received  = expert_exchange->collect(reply_bytes, slot, stream);
         const std::int64_t n = std::int64_t(t) * hidden;
         if (is_vec || ep_prefill_dtype == EpPrefillDtype::Fixed) {
             std::vector<const unsigned long long*> parts;
@@ -4463,25 +4671,28 @@ struct Executor::Impl {
             fast_streams[0] = stream;
             for (std::size_t r = 1; r < device.size(); ++r) {
                 fast_streams[r] = expert_peers[r].stream;
-                if (expert_ranges[r].second > expert_ranges[r].first) {
-                    ep_mask |= (1U << r);
-                }
+                if (expert_ranges[r].second > expert_ranges[r].first) { ep_mask |= (1U << r); }
             }
             pass_mask = ep_mask | (attn_tp_ready ? all_peer_mask : 0U);
         }
+
         struct FastPassGuard {
             Impl& impl;
             std::span<const cudaStream_t> streams;
             std::uint32_t mask = 0;
             bool active        = false;
+
             ~FastPassGuard() {
                 if (active) {
                     impl.fast_decode_active = false;
                     impl.fast_peer_mask     = 0;
                 }
             }
-        } fast_guard{*this, std::span<const cudaStream_t>(fast_streams.data(), fast_exchange ? device.size() : 0),
-                     pass_mask, pass_mask != 0};
+        } fast_guard{
+            *this,
+            std::span<const cudaStream_t>(fast_streams.data(), fast_exchange ? device.size() : 0),
+            pass_mask, pass_mask != 0};
+
         if (fast_guard.active) {
             fast_decode_active = true;
             fast_peer_mask     = ep_mask;
@@ -5380,9 +5591,9 @@ struct Executor::Impl {
         }
         if (delivery || !expert_peers.empty()) {
             if (delivery) {
-                const auto first =
-                    profile_slice(expert_ranges.empty() ? 0 : expert_ranges[0].first,
-                                  expert_ranges.empty() ? config.num_experts : expert_ranges[0].second);
+                const auto first = profile_slice(expert_ranges.empty() ? 0 : expert_ranges[0].first,
+                                                 expert_ranges.empty() ? config.num_experts
+                                                                       : expert_ranges[0].second);
                 delivery->drain();
                 delivery->prime(first ? &*first : nullptr);
             }
@@ -5641,9 +5852,8 @@ ExpertDeliveryStats Executor::expert_stats() const {
 }
 ExpertRouteCounts Executor::expert_totals() const {
     if (!impl_->delivery && impl_->expert_peers.empty()) { return {}; }
-    ExpertRouteCounts out =
-        impl_->delivery ? impl_->delivery->totals()
-                        : ExpertRouteCounts(impl_->config.num_hidden_layers);
+    ExpertRouteCounts out = impl_->delivery ? impl_->delivery->totals()
+                                            : ExpertRouteCounts(impl_->config.num_hidden_layers);
     // Expert parallelism: every rank's counts at its experts' places.
     for (std::size_t r = 1; r < impl_->expert_peers.size(); ++r) {
         if (!impl_->expert_peers[r].delivery) { continue; }
