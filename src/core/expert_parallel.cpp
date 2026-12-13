@@ -1,13 +1,34 @@
 #include "core/device_buffer.h"
+#include "core/device_wait.h"
 #include "core/expert_parallel.h"
 
+#include <algorithm>
 #include <stdexcept>
+#include <string>
 
 namespace ninfer {
+namespace {
+
+unsigned long long stream_capture_id(cudaStream_t stream) {
+    unsigned long long id          = 0;
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamGetCaptureInfo(stream, &status, &id));
+    return status == cudaStreamCaptureStatusActive ? id : 0;
+}
+
+void destroy_ev(cudaEvent_t& ev) noexcept {
+    if (ev != nullptr) {
+        (void)cudaEventDestroy(ev);
+        ev = nullptr;
+    }
+}
+
+} // namespace
 
 ExpertParallelExchange::ExpertParallelExchange(const DeviceContext& context,
                                                std::size_t input_bytes, std::size_t part_bytes)
-    : input_bytes_(input_bytes), part_bytes_(part_bytes) {
+    : root_device_(context.size() > 0 ? context.rank(0).device : 0), input_bytes_(input_bytes),
+      part_bytes_(part_bytes) {
     if (context.size() < 2) {
         throw std::invalid_argument("expert parallelism needs at least two ranks");
     }
@@ -15,24 +36,52 @@ ExpertParallelExchange::ExpertParallelExchange(const DeviceContext& context,
         throw std::invalid_argument(
             "an expert-parallel exchange carries a positive input and part");
     }
+    for (DownSlot& slot : down_slots_) {
+        CUDA_CHECK(cudaHostAlloc(&slot.host, input_bytes, cudaHostAllocPortable));
+        DeviceBinding bind(root_device_);
+        for (cudaEvent_t& ev : slot.filled) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+        }
+    }
     peers_.resize(context.size());
     for (std::size_t r = 1; r < context.size(); ++r) {
-        Peer& peer = peers_[r];
-        peer.down  = std::make_unique<StageLink>(
-            context, 0, r, StageLinkOptions{.slot_bytes = input_bytes, .slots = 2});
-        peer.up = std::make_unique<StageLink>(
+        Peer& peer  = peers_[r];
+        peer.device = context.rank(r).device;
+        peer.up     = std::make_unique<StageLink>(
             context, r, 0, StageLinkOptions{.slot_bytes = part_bytes, .slots = 2});
         {
             RankBinding bind(context, r);
             peer.input = DeviceBuffer(input_bytes);
             peer.part  = DeviceBuffer(part_bytes);
+            for (std::size_t s = 0; s < 2; ++s) {
+                for (cudaEvent_t& ev : peer.drained[s]) {
+                    CUDA_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+                }
+            }
         }
         RankBinding bind(context, 0);
         peer.received = DeviceBuffer(part_bytes);
     }
 }
 
-ExpertParallelExchange::~ExpertParallelExchange() = default;
+ExpertParallelExchange::~ExpertParallelExchange() {
+    for (std::size_t r = 1; r < peers_.size(); ++r) {
+        DeviceBinding bind(peers_[r].device);
+        for (std::size_t s = 0; s < 2; ++s) {
+            for (cudaEvent_t& ev : peers_[r].drained[s]) { destroy_ev(ev); }
+        }
+    }
+    for (DownSlot& slot : down_slots_) {
+        {
+            DeviceBinding bind(root_device_);
+            for (cudaEvent_t& ev : slot.filled) { destroy_ev(ev); }
+        }
+        if (slot.host != nullptr) {
+            (void)ninfer::free_host_memory(slot.host);
+            slot.host = nullptr;
+        }
+    }
+}
 
 std::size_t ExpertParallelExchange::send(const void* source, std::size_t bytes,
                                          cudaStream_t stream) {
@@ -41,16 +90,51 @@ std::size_t ExpertParallelExchange::send(const void* source, std::size_t bytes,
     }
     const std::size_t slot = next_slot_;
     next_slot_             = (next_slot_ + 1) % 2;
+    DownSlot& target       = down_slots_[slot];
+    DeviceBinding bind(root_device_);
+    const unsigned long long capture = stream_capture_id(stream);
     for (std::size_t r = 1; r < peers_.size(); ++r) {
-        peers_[r].down->send(source, bytes, slot, stream);
+        for (std::size_t piece = 0; piece < target.pieces; ++piece) {
+            if (peers_[r].drained_capture[slot][piece] != capture) { continue; }
+            CUDA_CHECK(cudaStreamWaitEvent(stream, peers_[r].drained[slot][piece], 0));
+        }
+    }
+    const std::size_t pieces      = bytes < kLinkMinimumPipelinedBytes ? 1 : kLinkPipelineDepth;
+    target.pieces                 = pieces;
+    const std::size_t piece_bytes = (bytes + pieces - 1) / pieces;
+    for (std::size_t piece = 0; piece < pieces; ++piece) {
+        const std::size_t offset = std::min(piece * piece_bytes, bytes);
+        const std::size_t length = std::min(piece_bytes, bytes - offset);
+        if (length != 0) {
+            CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(target.host) + offset,
+                                       static_cast<const std::byte*>(source) + offset, length,
+                                       cudaMemcpyDeviceToHost, stream));
+        }
+        CUDA_CHECK(cudaEventRecord(target.filled[piece], stream));
     }
     return slot;
 }
 
 void* ExpertParallelExchange::receive(std::size_t rank, std::size_t bytes, std::size_t slot,
                                       cudaStream_t stream) {
-    Peer& peer = peers_.at(rank);
-    peer.down->recv(peer.input.p, bytes, slot, stream);
+    Peer& peer                    = peers_.at(rank);
+    const DownSlot& source        = down_slots_.at(slot);
+    const std::size_t pieces      = source.pieces;
+    const std::size_t piece_bytes = (bytes + pieces - 1) / pieces;
+    DeviceBinding bind(peer.device);
+    for (std::size_t piece = 0; piece < pieces; ++piece) {
+        const std::size_t offset = std::min(piece * piece_bytes, bytes);
+        const std::size_t length = std::min(piece_bytes, bytes - offset);
+        CUDA_CHECK(cudaStreamWaitEvent(stream, source.filled[piece], 0));
+        const unsigned long long capture = stream_capture_id(stream);
+        if (length != 0) {
+            CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(peer.input.p) + offset,
+                                       static_cast<const std::byte*>(source.host) + offset, length,
+                                       cudaMemcpyHostToDevice, stream));
+        }
+        CUDA_CHECK(cudaEventRecord(peer.drained[slot][piece], stream));
+        peer.drained_capture[slot][piece] = capture;
+    }
     return peer.input.p;
 }
 

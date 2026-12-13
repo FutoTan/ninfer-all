@@ -418,6 +418,15 @@ struct ExpertDelivery::Impl {
     ExpertDeliveryStats counters;
     ExpertDeliveryMemory allocation;
     bool released = false;
+    bool all_resident = false;
+
+    [[nodiscard]] bool can_preload_all() const noexcept {
+        if (options.elastic || released || pools.empty()) { return false; }
+        for (const auto& pool : pools) {
+            if (pool.count < pool.capacity) { return false; }
+        }
+        return true;
+    }
     // The call being served and its post work: layer, bank, whether wide, whether it came with
     // the CPU's operands, and its routed experts.
     // Between a call's ready signal and the next request the GPU may read any layer's table (the
@@ -2338,6 +2347,7 @@ void ExpertDelivery::invalidate() {
     p.previous_layer = -1;
     p.previous_wide  = false;
     p.last_narrow = -1;
+    p.all_resident   = false;
     if (p.host_flag) {
         *static_cast<std::int32_t*>(p.host_flag->data()) = 0;
         p.cpu_flag.fill();
@@ -2385,6 +2395,13 @@ ExpertDeliveryMemory ExpertDelivery::memory() const noexcept {
 
 void ExpertDelivery::prime(const std::vector<std::vector<std::uint64_t>>* profile) {
     auto& p = *impl_;
+    if (p.all_resident) {
+        drain();
+        p.tier->reset();
+        std::lock_guard lock(p.mutex);
+        for (auto& layer : p.layers) { std::fill(layer.total.begin(), layer.total.end(), 0); }
+        return;
+    }
     invalidate();
     p.tier->reset();
     {
@@ -2392,7 +2409,10 @@ void ExpertDelivery::prime(const std::vector<std::vector<std::uint64_t>>* profil
         for (auto& layer : p.layers) { std::fill(layer.total.begin(), layer.total.end(), 0); }
     }
     p.set_free();
-    if (profile == nullptr) { return; }
+    if (profile == nullptr) {
+        if (p.can_preload_all()) { (void)preload_all(); }
+        return;
+    }
     const auto& counts = *profile;
     if (counts.size() != p.layers.size()) {
         throw std::invalid_argument("expert delivery: the profile describes other layers");
@@ -2441,6 +2461,42 @@ void ExpertDelivery::prime(const std::vector<std::vector<std::uint64_t>>* profil
     }
     p.counters = p.counters + delta;
 }
+
+bool ExpertDelivery::preload_all() {
+    auto& p = *impl_;
+    if (p.all_resident) { return true; }
+    if (!p.can_preload_all()) { return false; }
+    invalidate();
+    DeviceBinding bind(p.rank.device);
+    std::lock_guard lock(p.mutex);
+    ExpertDeliveryStats delta;
+    for (std::size_t li = 0; li < p.layers.size(); ++li) {
+        auto& layer = p.layers[li];
+        auto& free  = p.pool_of(li).free;
+        for (std::size_t e = 0; e < layer.source.experts.size(); ++e) {
+            if (free.empty()) { return false; }
+            const auto s = free.back();
+            free.pop_back();
+            p.occupy(s, li, std::int32_t(e), false);
+            for (std::size_t b = 0; b < layer.source.experts[e].size(); ++b) {
+                const auto& blob = layer.source.experts[e][b];
+                p.add_piece(p.slot_blob(s, b), blob);
+                p.slot_written(s, b, blob.bytes);
+            }
+            p.point_slot(li, std::int32_t(e), s);
+            ++delta.admissions;
+        }
+        p.flush_pieces(delta);
+        p.upload_tables();
+        p.finish(p.copies);
+    }
+    p.set_free();
+    p.counters     = p.counters + delta;
+    p.all_resident = true;
+    return true;
+}
+
+bool ExpertDelivery::fully_resident() const noexcept { return impl_->all_resident; }
 
 std::vector<std::vector<std::uint64_t>> ExpertDelivery::totals() const {
     std::lock_guard lock(impl_->mutex);

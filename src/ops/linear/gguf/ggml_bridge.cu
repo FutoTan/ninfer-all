@@ -919,6 +919,53 @@ __global__ void weighted_rows_kernel(const float* __restrict__ rows,
     }
 }
 
+template <typename OutT>
+__global__ void weighted_rows_float_kernel(const float* __restrict__ rows,
+                                           const std::int32_t* __restrict__ ids,
+                                           const float* __restrict__ weights, int per_token,
+                                           int row_values, OutT* __restrict__ out) {
+    const std::int64_t first = std::int64_t(blockIdx.x) * per_token;
+    const int quads          = row_values / 4;
+    for (int q = threadIdx.x; q < quads; q += blockDim.x) {
+        float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int k = 0; k < per_token; ++k) {
+            const std::int64_t p = first + k;
+            if (ids[p] < 0) { continue; }
+            const float w  = weights[p];
+            const float4 v = *reinterpret_cast<const float4*>(rows + p * row_values + q * 4);
+            sum.x += w * v.x;
+            sum.y += w * v.y;
+            sum.z += w * v.z;
+            sum.w += w * v.w;
+        }
+        const std::int64_t dst = std::int64_t(blockIdx.x) * row_values + q * 4;
+        if constexpr (std::is_same_v<OutT, float>) {
+            *reinterpret_cast<float4*>(out + dst) = sum;
+        } else {
+            const __nv_bfloat162 lo = __floats2bfloat162_rn(sum.x, sum.y);
+            const __nv_bfloat162 hi = __floats2bfloat162_rn(sum.z, sum.w);
+            uint2 packed;
+            packed.x                             = *reinterpret_cast<const unsigned*>(&lo);
+            packed.y                             = *reinterpret_cast<const unsigned*>(&hi);
+            *reinterpret_cast<uint2*>(out + dst) = packed;
+        }
+    }
+    for (int r = quads * 4 + threadIdx.x; r < row_values; r += blockDim.x) {
+        float sum = 0.0f;
+        for (int k = 0; k < per_token; ++k) {
+            const std::int64_t p = first + k;
+            if (ids[p] < 0) { continue; }
+            sum += weights[p] * rows[p * row_values + r];
+        }
+        const std::int64_t dst = std::int64_t(blockIdx.x) * row_values + r;
+        if constexpr (std::is_same_v<OutT, float>) {
+            out[dst] = sum;
+        } else {
+            out[dst] = __float2bfloat16(sum);
+        }
+    }
+}
+
 __global__ void add_fixed_parts_kernel(unsigned long long* __restrict__ sums, FixedParts parts,
                                        std::int64_t n) {
     const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -926,6 +973,65 @@ __global__ void add_fixed_parts_kernel(unsigned long long* __restrict__ sums, Fi
     unsigned long long sum = sums[i];
     for (int j = 0; j < parts.count; ++j) { sum += parts.part[j][i]; }
     sums[i] = sum;
+}
+
+__global__ void add_fixed_parts_to_f32_kernel(float* __restrict__ y, FixedParts parts,
+                                              std::int64_t n) {
+    const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) { return; }
+    unsigned long long sum = 0;
+    for (int j = 0; j < parts.count; ++j) { sum += parts.part[j][i]; }
+    y[i] += float(double(static_cast<long long>(sum)) * (1.0 / 4294967296.0));
+}
+
+template <typename InT>
+struct TypedParts {
+    const InT* part[kMaxFixedParts];
+    int count;
+};
+
+template <typename InT>
+__global__ void add_typed_parts_to_f32_kernel(float* __restrict__ y, TypedParts<InT> parts,
+                                              std::int64_t n) {
+    const std::int64_t q     = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::int64_t quads = n / 4;
+    if (q < quads) {
+        const std::int64_t i = q * 4;
+        float4 acc           = *reinterpret_cast<const float4*>(y + i);
+        for (int j = 0; j < parts.count; ++j) {
+            if constexpr (std::is_same_v<InT, float>) {
+                const float4 v = *reinterpret_cast<const float4*>(parts.part[j] + i);
+                acc.x += v.x;
+                acc.y += v.y;
+                acc.z += v.z;
+                acc.w += v.w;
+            } else {
+                const uint2 w = *reinterpret_cast<const uint2*>(parts.part[j] + i);
+                const float2 lo =
+                    __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w.x));
+                const float2 hi =
+                    __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w.y));
+                acc.x += lo.x;
+                acc.y += lo.y;
+                acc.z += hi.x;
+                acc.w += hi.y;
+            }
+        }
+        *reinterpret_cast<float4*>(y + i) = acc;
+        return;
+    }
+    const std::int64_t tail = quads * 4 + (q - quads);
+    if (tail < n) {
+        float acc = y[tail];
+        for (int j = 0; j < parts.count; ++j) {
+            if constexpr (std::is_same_v<InT, float>) {
+                acc += parts.part[j][tail];
+            } else {
+                acc += __bfloat162float(parts.part[j][tail]);
+            }
+        }
+        y[tail] = acc;
+    }
 }
 
 } // namespace
@@ -960,6 +1066,28 @@ void moe_weighted_rows(const float* rows, const std::int32_t* ids, const float* 
     detail::check(cudaGetLastError(), "moe_weighted_rows launch");
 }
 
+void moe_weighted_rows_bf16(const float* rows, const std::int32_t* ids, const float* weights,
+                            int tokens, int per_token, int row_values, __nv_bfloat16* out,
+                            cudaStream_t stream) {
+    if (tokens <= 0 || per_token <= 0 || row_values <= 0) {
+        throw std::invalid_argument("gguf moe_weighted_rows_bf16: invalid shape");
+    }
+    weighted_rows_float_kernel<__nv_bfloat16>
+        <<<tokens, 256, 0, stream>>>(rows, ids, weights, per_token, row_values, out);
+    detail::check(cudaGetLastError(), "moe_weighted_rows_bf16 launch");
+}
+
+void moe_weighted_rows_f32(const float* rows, const std::int32_t* ids, const float* weights,
+                           int tokens, int per_token, int row_values, float* out,
+                           cudaStream_t stream) {
+    if (tokens <= 0 || per_token <= 0 || row_values <= 0) {
+        throw std::invalid_argument("gguf moe_weighted_rows_f32: invalid shape");
+    }
+    weighted_rows_float_kernel<float>
+        <<<tokens, 256, 0, stream>>>(rows, ids, weights, per_token, row_values, out);
+    detail::check(cudaGetLastError(), "moe_weighted_rows_f32 launch");
+}
+
 void add_fixed_parts(unsigned long long* sums, const unsigned long long* const* parts, int count,
                      std::int64_t n, cudaStream_t stream) {
     if (count < 0 || count > kMaxFixedParts || n < 0) {
@@ -971,6 +1099,49 @@ void add_fixed_parts(unsigned long long* sums, const unsigned long long* const* 
     for (int j = 0; j < count; ++j) { packed.part[j] = parts[j]; }
     add_fixed_parts_kernel<<<unsigned((n + 255) / 256), 256, 0, stream>>>(sums, packed, n);
     detail::check(cudaGetLastError(), "add_fixed_parts launch");
+}
+
+void add_fixed_parts_to_f32(float* y, const unsigned long long* const* parts, int count,
+                            std::int64_t n, cudaStream_t stream) {
+    if (count < 0 || count > kMaxFixedParts || n < 0) {
+        throw std::invalid_argument("gguf add_fixed_parts_to_f32: 0..8 parts");
+    }
+    if (count == 0 || n == 0) { return; }
+    FixedParts packed{};
+    packed.count = count;
+    for (int j = 0; j < count; ++j) { packed.part[j] = parts[j]; }
+    add_fixed_parts_to_f32_kernel<<<unsigned((n + 255) / 256), 256, 0, stream>>>(y, packed, n);
+    detail::check(cudaGetLastError(), "add_fixed_parts_to_f32 launch");
+}
+
+void add_bf16_parts_to_f32(float* y, const __nv_bfloat16* const* parts, int count, std::int64_t n,
+                           cudaStream_t stream) {
+    if (count < 0 || count > kMaxFixedParts || n < 0) {
+        throw std::invalid_argument("gguf add_bf16_parts_to_f32: 0..8 parts");
+    }
+    if (count == 0 || n == 0) { return; }
+    TypedParts<__nv_bfloat16> packed{};
+    packed.count = count;
+    for (int j = 0; j < count; ++j) { packed.part[j] = parts[j]; }
+    const std::int64_t work = (n / 4) + (n % 4);
+    add_typed_parts_to_f32_kernel<__nv_bfloat16>
+        <<<unsigned((work + 255) / 256), 256, 0, stream>>>(y, packed, n);
+    detail::check(cudaGetLastError(), "add_bf16_parts_to_f32 launch");
+}
+
+void add_f32_parts_to_f32(float* y, const float* const* parts, int count, std::int64_t n,
+                          cudaStream_t stream) {
+    if (count < 0 || count > kMaxFixedParts || n < 0) {
+        throw std::invalid_argument("gguf add_f32_parts_to_f32: 0..8 parts");
+    }
+    if (count == 0 || n == 0) { return; }
+    TypedParts<float> packed{};
+    packed.count = count;
+    for (int j = 0; j < count; ++j) { packed.part[j] = parts[j]; }
+    const std::int64_t work = (n / 4) + (n % 4);
+    add_typed_parts_to_f32_kernel<float>
+        <<<unsigned((work + 255) / 256), 256, 0, stream>>>(y, packed, n);
+    detail::check(cudaGetLastError(), "add_f32_parts_to_f32 launch");
 }
 
 namespace {
